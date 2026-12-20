@@ -1,0 +1,7 @@
+{
+  "protected": [
+    { "path": "target/*", "reason": "cargo build output. Edit the crate sources instead." }
+  ],
+  "tests": [],
+  "format": { "rs": "rustfmt --edition 2021" }
+}

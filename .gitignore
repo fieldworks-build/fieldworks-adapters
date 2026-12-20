@@ -3,3 +3,6 @@ write_audit.jsonl
 __pycache__/
 *.pyc
 pki/
+
+# Claude Code session state (test lock)
+.claude/state/

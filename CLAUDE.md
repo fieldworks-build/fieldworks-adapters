@@ -4,6 +4,19 @@ Rust workspace: the FieldWorks Protocol Adapter Layer. Each crate is an MCP serv
 
 This is a framework component — no waterworks-specific imports, no hardcoded plant topology. Plant-agnostic by design.
 
+## How work flows here
+
+1. **Intent** is a GitHub issue: problem, outcome, constraints, open questions. Assignee = in progress; a merged PR with `Closes #N` = done.
+2. **Plan** before code. Features use the `plan-change` skill, which writes `docs/plans/gh-<n>-<slug>.md`; bugs use `fix-bug` (failing test first, then tests locked).
+3. **Build** against the plan. If the work departs from it, update the plan file in the same commit.
+4. **Verify**: `scripts/verify.sh` must end with `VERIFY OK`. Paste the output before calling anything done.
+5. **Review** against `REVIEW.md` before merge.
+6. **Parallel work**: one issue per git worktree (`claude --worktree gh-<n>`), and only when the plans touch different files. Assign each issue before starting.
+
+**Contract changes cross repos.** The tool surface, VQT envelope and error codes are defined in fieldworks-spec Part I and checked by fieldworks-core's `fieldworks test-adapter`. A change to any of them needs linked issues in those repos; each repo's plan covers its own part.
+
+Hooks in `.claude/hooks/` read `.claude/workflow.json`: rustfmt runs on every edited `.rs`, and `target/` is never edited. Tests live in `#[cfg(test)]` modules next to the code, so the test lock is a diff check the `fix-bug` skill runs, not a hook.
+
 ## Building
 
 ```bash
@@ -20,7 +33,10 @@ Requires **Rust 1.75+** (stable async fn in traits).
 ## Testing
 
 ```bash
-# Unit tests — no infrastructure required (always run these)
+# CI's unit job: cargo fmt --check, clippy -D warnings, cargo test, cargo audit
+scripts/verify.sh
+
+# Unit tests alone — no infrastructure required
 cargo test --workspace
 
 # Integration tests — need a live broker
@@ -30,7 +46,7 @@ OPCUA_TEST_HOST=opc.tcp://localhost:4840 cargo test -p opcua-mcp
 
 `modbus-mcp` and `opcua-mcp` have no Rust-level integration test — their connection-dependent behavior is exercised via the `fieldworks test-adapter` CLI against the fixture simulators in `modbus-mcp/sim/` and `opcua-mcp/sim/` (`python <adapter>/sim/simulator.py --port <port>`). CI wires both the same way it does mqtt-mcp's live Mosquitto broker. opcua-mcp's simulator must be reached via `127.0.0.1`, not `localhost` — `async-opcua`'s TCP transport doesn't fall back past the first DNS-resolved address, and `localhost` resolves to `::1` first on Linux.
 
-CI runs unit-only suite on every push. Don't break `cargo test --workspace`.
+CI runs the unit job (what `scripts/verify.sh` runs) and the conformance job on every push and PR. verify.sh doesn't run conformance: a change to a tool's surface, annotations or error mapping runs `fieldworks test-adapter` against the matching simulator before its PR, as in `.github/workflows/test.yml`. `cargo audit` fails on advisories published after the last green run, so a red audit on an unrelated PR usually means `cargo update -p <crate>`.
 
 ## Workspace layout
 
