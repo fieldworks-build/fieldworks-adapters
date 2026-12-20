@@ -82,13 +82,18 @@ jobs:
         run: |
           docker run -d --name mosquitto -p 1883:1883 eclipse-mosquitto:2 \
             sh -c "printf 'listener 1883\nallow_anonymous true\n' > /mosquitto/config/mosquitto.conf && mosquitto -c /mosquitto/config/mosquitto.conf"
-          for i in $(seq 1 10); do
-            (echo > /dev/tcp/127.0.0.1/1883) >/dev/null 2>&1 && break
+          # A retained topic gives mqtt-mcp's known-tag checks something to
+          # read; an empty broker would skip them. Retrying the publish is the
+          # readiness check: an open host port can precede the broker inside
+          # the container listening (the 2026-12 runner image fails a publish
+          # sent 0.3 s after start). 127.0.0.1, not localhost, as for opcua.
+          for i in $(seq 1 20); do
+            docker exec mosquitto mosquitto_pub -h 127.0.0.1 -r -t Plant/Test/Pump01/Flow -m 42.5 && exit 0
             sleep 1
           done
-          # A retained topic gives mqtt-mcp's known-tag checks something to
-          # read; an empty broker would skip them.
-          docker exec mosquitto mosquitto_pub -r -t Plant/Test/Pump01/Flow -m 42.5
+          echo "Mosquitto never accepted the seed publish" >&2
+          docker logs mosquitto >&2
+          exit 1
 
       - name: Start Modbus simulator (fixture device, conformance testing only)
         run: |
