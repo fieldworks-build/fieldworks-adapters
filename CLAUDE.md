@@ -15,7 +15,7 @@ This is a framework component — no waterworks-specific imports, no hardcoded p
 
 **Contract changes cross repos.** The tool surface, VQT envelope and error codes are defined in fieldworks-spec Part I and checked by fieldworks-core's `fieldworks test-adapter`. A change to any of them needs linked issues in those repos; each repo's plan covers its own part.
 
-Hooks in `.claude/hooks/` read `.claude/workflow.json`: rustfmt runs on every edited `.rs`, and `target/` is never edited. Tests live in `#[cfg(test)]` modules next to the code, so the test lock is a diff check the `fix-bug` skill runs, not a hook.
+The skills and hooks come from the `dev-workflow` plugin, which `.claude/settings.json` enables. Install it once per machine: `claude plugin marketplace add smslavin/dev-workflow`, then `claude plugin install dev-workflow@dev-workflow`. Its hooks read `.claude/workflow.json`: rustfmt runs on every edited `.rs`, and `target/` is never edited. Tests live in `#[cfg(test)]` modules next to the code, so the test lock is a diff check the `fix-bug` skill runs, not a hook.
 
 ## Building
 
