@@ -140,27 +140,27 @@ fn not_connected(tag_id: Option<&str>) -> CallToolResult {
     })
 }
 
-/// One `scan` result.
+/// One `scan` result: the reading, plus whether it is the broker's stored copy.
 fn scan_entry(msg: &ReceivedMessage) -> serde_json::Value {
     let vqt = msg.to_vqt();
     json!({
         "topic": msg.topic,
         "last_value": vqt.value,
-        "quality": "good",
-        "timestamp": msg.timestamp,
+        "quality": vqt.quality,
+        "timestamp": vqt.timestamp,
         "retain": msg.retain,
     })
 }
 
 /// A value from the cache, for when no message arrived.
-fn from_cache(mut vqt: Vqt) -> Vqt {
-    vqt.quality = Quality::Uncertain; // stale
-    vqt
+fn from_cache(vqt: Vqt) -> Vqt {
+    connection::possibly_stale(vqt)
 }
 
 /// How long `read_tag` waits for any message.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `read_tag` waits for a live message once it has the retained one.
+/// A topic published less often than this reads as uncertain.
 const LIVE_WAIT: Duration = Duration::from_secs(3);
 
 fn now_iso() -> String {
@@ -428,7 +428,9 @@ impl MqttMcpServer {
     #[tool(
         description = "Discover active MQTT topics by subscribing to a wildcard pattern and \
         collecting published messages over a defined observation window. \
-        Returns the set of topics seen during the window with their last VQT.",
+        Returns the set of topics seen during the window with their last VQT. \
+        Quality uncertain with retain true means nothing was published during the window: \
+        the value is the broker's stored copy and may be old, whatever its timestamp says.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn scan(
@@ -536,8 +538,9 @@ impl MqttMcpServer {
 
     #[tool(
         description = "Read the current value of a single tag by its MQTT topic path. \
-        Subscribes to the topic, waits for a message (retained or live) within a 10-second \
-        timeout, then unsubscribes. Returns a VQT envelope. Quality is always present.",
+        Waits up to 10 seconds for a message. If the broker only has a stored (retained) value, \
+        returns it after 3 seconds with quality uncertain: it may be old, whatever its timestamp \
+        says. Returns a VQT envelope. Quality is always present.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn read_tag(

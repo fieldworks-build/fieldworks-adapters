@@ -30,35 +30,62 @@ pub struct ReceivedMessage {
 }
 
 impl ReceivedMessage {
-    /// The message as a VQT.
+    /// The message as a VQT. A retained message is the broker's stored copy, of
+    /// unknown age, so it is never better than uncertain.
     pub fn to_vqt(&self) -> Vqt {
-        parse_mqtt_payload(&self.topic, &self.payload, &self.timestamp)
+        let vqt = parse_mqtt_payload(&self.topic, &self.payload, &self.timestamp);
+        if self.retain {
+            possibly_stale(vqt)
+        } else {
+            vqt
+        }
     }
+}
+
+/// Lower a good value to uncertain. Uncertain and bad stay as they are.
+pub fn possibly_stale(mut vqt: Vqt) -> Vqt {
+    if vqt.quality == Quality::Good {
+        vqt.quality = Quality::Uncertain;
+    }
+    vqt
 }
 
 // ── Reading from the broadcast channel ────────────────────────────────────────
 
 /// The current message for `topic`, or None if nothing arrives within `timeout`.
+///
+/// The broker answers a subscription with its retained copy first, so after one
+/// this waits up to `live_wait` for the publisher itself, then settles for it.
 pub async fn await_reading(
     rx: &mut broadcast::Receiver<ReceivedMessage>,
     topic: &str,
     timeout: Duration,
-    _live_wait: Duration,
+    live_wait: Duration,
 ) -> Option<ReceivedMessage> {
-    tokio::time::timeout(timeout, async {
-        loop {
-            match rx.recv().await {
-                Ok(msg) if msg.topic == topic => return Some(msg),
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+    let mut retained = None;
+    let mut deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(msg)) if msg.topic == topic => {
+                if !msg.retain {
+                    return Some(msg);
+                }
+                // Only the first copy starts the wait: other calls subscribing
+                // to the topic make the broker send more.
+                if retained.is_none() {
+                    deadline = deadline.min(tokio::time::Instant::now() + live_wait);
+                }
+                retained = Some(msg);
             }
+            Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return retained,
         }
-    })
-    .await
-    .unwrap_or(None)
+    }
 }
 
-/// The latest message per topic seen during `duration`.
+/// The latest message per topic seen during `duration`. A retained copy never
+/// replaces a live message: the broker sends one to every listener whenever any
+/// call subscribes.
 pub async fn collect_latest(
     rx: &mut broadcast::Receiver<ReceivedMessage>,
     duration: Duration,
@@ -68,7 +95,10 @@ pub async fn collect_latest(
         loop {
             match rx.recv().await {
                 Ok(msg) => {
-                    seen.insert(msg.topic.clone(), msg);
+                    let have_live = seen.get(&msg.topic).is_some_and(|m| !m.retain);
+                    if !(msg.retain && have_live) {
+                        seen.insert(msg.topic.clone(), msg);
+                    }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!("receiver lagged, missed {n} messages");
@@ -83,24 +113,35 @@ pub async fn collect_latest(
 
 // ── Subscriptions ─────────────────────────────────────────────────────────────
 
-/// Topic filters in use on the shared client.
+/// Topic filters in use, with the number of calls using each. All calls share
+/// one client, and an UNSUBSCRIBE ends the filter for every one of them.
 #[derive(Clone, Default)]
-pub struct Subscriptions {}
+pub struct Subscriptions(Arc<Mutex<HashMap<String, usize>>>);
 
-/// One call's use of a topic filter, released on drop.
+/// One call's use of a topic filter. Released on drop, so a cancelled call
+/// can't leave it subscribed.
 pub struct Subscription {
+    users: Subscriptions,
     client: AsyncClient,
     filter: String,
 }
 
 impl Subscriptions {
-    /// Subscribe to `filter`; the broker then sends its retained messages.
+    /// Subscribe to `filter`. Always sends SUBSCRIBE, even if another call has
+    /// the filter: that is what makes the broker send its retained messages.
     pub async fn open(
         &self,
         client: &AsyncClient,
         filter: &str,
     ) -> Result<Subscription, ClientError> {
+        *self
+            .0
+            .lock()
+            .unwrap()
+            .entry(filter.to_string())
+            .or_insert(0) += 1;
         let subscription = Subscription {
+            users: self.clone(),
             client: client.clone(),
             filter: filter.to_string(),
         };
@@ -111,7 +152,20 @@ impl Subscriptions {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        let _ = self.client.try_unsubscribe(&self.filter);
+        let mut users = self.users.0.lock().unwrap();
+        let Some(count) = users.get_mut(&self.filter) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            users.remove(&self.filter);
+            // Sent under the lock, so it can't overtake a new call's SUBSCRIBE.
+            // If the queue is full the filter stays subscribed: extra traffic,
+            // not wrong values.
+            if let Err(e) = self.client.try_unsubscribe(&self.filter) {
+                tracing::warn!("could not unsubscribe '{}': {e}", self.filter);
+            }
+        }
     }
 }
 

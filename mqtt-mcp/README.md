@@ -34,6 +34,17 @@ The server speaks MCP over stdio — wire it up in your MCP client config.
 | `write_tag` | Publish a setpoint with operator attribution and audit log entry |
 | `get_server_info` | Server metadata, connection state, capability list |
 
+## Retained values and quality
+
+A broker keeps the last retained message on a topic and sends it to every new subscriber, however old it is. MQTT 3.1.1 doesn't say when it was published. So a value the adapter has only from a retained message is reported as `uncertain`, not `good`:
+
+- `read_tag` waits up to 3 seconds for the publisher after a retained message arrives, then returns the retained value as `uncertain`. A live message is returned at once.
+- `scan` reports a topic as `uncertain`, with `retain: true`, if nothing was published to it during the scan.
+
+A quality of `uncertain` or `bad` in a JSON payload is never raised. A payload's own `timestamp` is passed on; without one, `timestamp` is the time the adapter received the message, which says nothing about a retained value's age.
+
+A device that publishes only on change, or less often than every 3 seconds, can read `uncertain` while healthy.
+
 ## Optional topology.yaml
 
 Place a `topology.yaml` next to the binary (or one directory up) to enable rich tag metadata and write-permission enforcement. Without it, `discover_tags` falls back to the live scan cache and all writes are denied.

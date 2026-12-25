@@ -1,6 +1,6 @@
 # Plan: Report old retained values as uncertain in mqtt-mcp
 
-Issue: #27 · Status: accepted · Accepted: 2026-12-25
+Issue: #27 · Status: done · Accepted: 2026-12-25
 
 ## Intent
 A value the adapter has only from the broker's retained copy is reported as `uncertain`, not
@@ -114,4 +114,14 @@ A release (1.0.8) is separate and yours to call.
 - `scripts/verify.sh` ends with `VERIFY OK`.
 
 ## Changes during build
-(Empty when the plan is written. Add a line when implementation departs from the plan.)
+- `flume` is a dev-dependency (it was already in the lockfile through rumqttc). It lets a test
+  see the SUBSCRIBE and UNSUBSCRIBE a client sends without a broker.
+- Ten of the twelve new tests failed first. The other two cover behaviour that was already right:
+  a live message returns at once, and a cancelled call releases its filter.
+- Against Mosquitto: the dead topic read `uncertain` in 3.0 s, the live one `good` in 2.0 s, and
+  the JSON one `bad` with its 2020 timestamp in both tools. Both overlapping scans reported the
+  live topic as live. `test-adapter` passed, with one skip (INVALID_VALUE) as in CI.
+- **Found, not fixed here:** the default client ID is always `fieldworks-mqtt-mcp`. Two adapters on
+  one broker keep disconnecting each other, and healthy topics then read `uncertain`. It showed up
+  when the reproduction and `test-adapter` ran at the same time. `connect` accepts
+  `options.client_id` as a workaround.
