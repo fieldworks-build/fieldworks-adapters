@@ -25,7 +25,7 @@ import argparse
 import asyncio
 from datetime import timedelta
 
-from asyncua import Server
+from asyncua import Server, ua
 from asyncua.common.node import Node
 
 
@@ -44,11 +44,16 @@ async def build_server(host: str, port: int) -> tuple[Server, Node]:
     objects = server.get_objects_node()
     pump = await objects.add_object(idx, "Pump01")
 
-    flow = await pump.add_variable(f"ns={idx};s=Pump01.FlowRate", "FlowRate", 312.7)
-    running = await pump.add_variable(f"ns={idx};s=Pump01.Running", "Running", True)
-    setpoint = await pump.add_variable(
-        f"ns={idx};s=Pump01.SpeedSetpoint", "SpeedSetpoint", 0.0
-    )
+    async def add(name: str, value) -> Node:
+        return await pump.add_variable_with_id(
+            ua.NodeId(f"Pump01.{name}", idx),
+            ua.QualifiedName(name, idx),
+            ua.Variant.from_python(value),
+        )
+
+    flow = await add("FlowRate", 312.7)
+    await add("Running", True)
+    setpoint = await add("SpeedSetpoint", 0.0)
     await setpoint.set_writable()
 
     await server.historize_node_data_change(flow, period=timedelta(days=1), count=1000)
