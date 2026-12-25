@@ -246,6 +246,72 @@ fn a_history_value_never_says_stale() {
     assert_eq!(data_value_to_vqt("ns=2;s=X", &dv, "").stale, None);
 }
 
+// ── Readings in the node tree (fieldworks-adapters#38) ────────────────────
+
+/// A tree node for `ns=2;s=X` after a read that returned `result`.
+fn node_after(result: Result<Vec<DataValue>, StatusCode>) -> serde_json::Value {
+    let mut node = serde_json::json!({ "node_id": "ns=2;s=X", "node_class": "Variable" });
+    add_reading(&mut node, reading_from_result("ns=2;s=X", result, "bar"));
+    node
+}
+
+fn read_as(status: StatusCode) -> Result<Vec<DataValue>, StatusCode> {
+    Ok(vec![DataValue::new_now_status(
+        Variant::Double(4.5),
+        status,
+    )])
+}
+
+#[test]
+fn a_tree_node_carries_the_whole_reading() {
+    for (status, quality, stale) in [
+        (StatusCode::Good, "good", None),
+        (StatusCode::BadSensorFailure, "bad", None),
+        (
+            StatusCode::UncertainLastUsableValue,
+            "uncertain",
+            Some(true),
+        ),
+    ] {
+        let node = node_after(read_as(status));
+        assert_eq!(node["node_id"], "ns=2;s=X", "{status}");
+        assert_eq!(node["node_class"], "Variable", "{status}");
+        assert_eq!(node["tag_id"], "ns=2;s=X", "{status}");
+        assert_eq!(node["value"], 4.5, "{status}");
+        assert_eq!(node["quality"], quality, "{status}");
+        assert_eq!(node["units"], "bar", "{status}");
+        assert!(node["timestamp"].is_string(), "{status}");
+        assert_eq!(node.get("stale").and_then(|s| s.as_bool()), stale);
+        assert!(node.get("error").is_none(), "{status}");
+    }
+}
+
+#[test]
+fn a_tree_node_and_read_tag_agree() {
+    let result = read_as(StatusCode::UncertainLastUsableValue);
+    let vqt = reading_from_result("ns=2;s=X", result.clone(), "bar").unwrap();
+    let node = node_after(result);
+    for (field, value) in serde_json::to_value(vqt).unwrap().as_object().unwrap() {
+        assert_eq!(node.get(field), Some(value), "{field}");
+    }
+}
+
+#[test]
+fn a_tree_node_that_cannot_be_read_says_why() {
+    for (result, code) in [
+        (Err(StatusCode::BadTimeout), "CONNECTION_ERROR"),
+        (read_as(StatusCode::BadNodeIdUnknown), "TAG_NOT_FOUND"),
+        (Ok(vec![]), "TAG_NOT_FOUND"),
+    ] {
+        let node = node_after(result);
+        assert_eq!(node["error"]["code"], code, "{node}");
+        assert_eq!(node["error"]["tag_id"], "ns=2;s=X", "{node}");
+        assert!(!node["error"]["message"].as_str().unwrap().is_empty());
+        assert!(node.get("value").is_none(), "{node}");
+        assert!(node.get("quality").is_none(), "{node}");
+    }
+}
+
 // ── validate_write ────────────────────────────────────────────────────────
 
 #[test]

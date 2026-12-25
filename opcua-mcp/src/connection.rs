@@ -328,6 +328,26 @@ pub async fn browse_flat(
     Ok(results)
 }
 
+pub fn reading_from_result(
+    tag_id: &str,
+    result: Result<Vec<DataValue>, StatusCode>,
+    units: &str,
+) -> Result<Vqt, AdapterError> {
+    let failed = || AdapterError {
+        code: ErrorCode::ConnectionError,
+        message: String::new(),
+        tag_id: None,
+    };
+    let dv = result.map_err(|_| failed())?.pop().ok_or_else(failed)?;
+    Ok(read_to_vqt(tag_id, &dv, units))
+}
+
+pub fn add_reading(node: &mut serde_json::Value, reading: Result<Vqt, AdapterError>) {
+    if let Ok(vqt) = reading {
+        node["value"] = serde_json::to_value(vqt.value).unwrap();
+    }
+}
+
 /// Recursive tree builder — returns nested serde_json::Value. Hard cap: 1000 nodes.
 pub async fn browse_tree(
     session: &Session,
@@ -378,25 +398,14 @@ pub async fn browse_tree(
             });
 
             if include_values && is_variable {
-                if let Ok(dvs) = session
+                let result = session
                     .read(
-                        &[ReadValueId {
-                            node_id: rr.node_id.node_id.clone(),
-                            attribute_id: AttributeId::Value as u32,
-                            ..Default::default()
-                        }],
+                        &[make_read_value_id(rr.node_id.node_id.clone())],
                         TimestampsToReturn::Source,
                         0.0,
                     )
-                    .await
-                {
-                    if let Some(dv) = dvs.into_iter().next() {
-                        if let Some(v) = &dv.value {
-                            entry["value"] = serde_json::to_value(variant_to_tag_value(v))
-                                .unwrap_or(serde_json::Value::Null);
-                        }
-                    }
-                }
+                    .await;
+                add_reading(&mut entry, reading_from_result(&node_id_str, result, ""));
             }
 
             let subtree = Box::pin(browse_tree(
