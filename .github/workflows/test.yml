@@ -106,18 +106,22 @@ jobs:
           pip install -r modbus-mcp/sim/requirements.txt
           python modbus-mcp/sim/simulator.py --port 5502 &
           for i in $(seq 1 10); do
-            (echo > /dev/tcp/127.0.0.1/5502) >/dev/null 2>&1 && break
+            (echo > /dev/tcp/127.0.0.1/5502) >/dev/null 2>&1 && exit 0
             sleep 1
           done
+          echo "Modbus simulator never started listening on 5502" >&2
+          exit 1
 
       - name: Start OPC-UA simulator (fixture server, conformance testing only)
         run: |
           pip install -r opcua-mcp/sim/requirements.txt
           python opcua-mcp/sim/simulator.py --port 4860 &
           for i in $(seq 1 10); do
-            (echo > /dev/tcp/127.0.0.1/4860) >/dev/null 2>&1 && break
+            (echo > /dev/tcp/127.0.0.1/4860) >/dev/null 2>&1 && exit 0
             sleep 1
           done
+          echo "OPC-UA simulator never started listening on 4860" >&2
+          exit 1
 
       # Every check must run, not skip: a skipped check passes, so a missing
       # fixture would hide a regression. Each step names the checks it
