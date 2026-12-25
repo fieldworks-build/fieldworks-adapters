@@ -60,6 +60,15 @@ pub struct TopologyConfig {
     pub write_permissions: HashMap<String, WritePermission>,
 }
 
+impl TopologyConfig {
+    pub fn units_by_tag(&self) -> HashMap<String, String> {
+        self.tags
+            .iter()
+            .map(|t| (t.tag_id.clone(), t.units.clone()))
+            .collect()
+    }
+}
+
 pub fn load_topology() -> TopologyConfig {
     let candidates = ["topology.yaml", "topology.yml", "../topology.yaml"];
     for path in &candidates {
@@ -328,32 +337,75 @@ pub async fn browse_flat(
     Ok(results)
 }
 
+/// The current value of one node, as a VQT.
+pub async fn read_current(
+    session: &Session,
+    tag_id: &str,
+    node_id: NodeId,
+    units: &str,
+) -> Result<Vqt, AdapterError> {
+    let result = session
+        .read(
+            &[make_read_value_id(node_id)],
+            TimestampsToReturn::Both,
+            0.0,
+        )
+        .await;
+    reading_from_result(tag_id, result, units)
+}
+
+/// What a read of one node returned, as a VQT or a framework error.
 pub fn reading_from_result(
     tag_id: &str,
     result: Result<Vec<DataValue>, StatusCode>,
     units: &str,
 ) -> Result<Vqt, AdapterError> {
-    let failed = || AdapterError {
-        code: ErrorCode::ConnectionError,
-        message: String::new(),
-        tag_id: None,
+    let error = |code, message| AdapterError {
+        code,
+        message,
+        tag_id: Some(tag_id.to_string()),
     };
-    let dv = result.map_err(|_| failed())?.pop().ok_or_else(failed)?;
-    Ok(read_to_vqt(tag_id, &dv, units))
+    let mut dvs =
+        result.map_err(|sc| error(ErrorCode::ConnectionError, format!("read_tag: {sc}")))?;
+    match dvs.pop() {
+        // BadNodeIdUnknown means the NodeId doesn't refer to anything in
+        // the server's address space — that's TAG_NOT_FOUND, not a VQT
+        // with quality=bad. Every other Bad status (device failure,
+        // sensor fault, comm loss downstream of the OPC-UA server, etc.)
+        // is a real reading the server is telling us not to trust, which
+        // is exactly what VQT's Bad quality exists to represent — those
+        // still return a VQT, not an error.
+        Some(dv) if is_node_id_unknown(dv.status) => Err(error(
+            ErrorCode::TagNotFound,
+            format!("NodeId '{tag_id}' does not exist on the server (BadNodeIdUnknown)"),
+        )),
+        Some(dv) => Ok(read_to_vqt(tag_id, &dv, units)),
+        None => Err(error(
+            ErrorCode::TagNotFound,
+            format!("no result returned for {tag_id}"),
+        )),
+    }
 }
 
+/// Put a reading's fields on a tree node, or `error` if there is no reading.
 pub fn add_reading(node: &mut serde_json::Value, reading: Result<Vqt, AdapterError>) {
-    if let Ok(vqt) = reading {
-        node["value"] = serde_json::to_value(vqt.value).unwrap();
+    match reading {
+        Ok(vqt) => {
+            if let serde_json::Value::Object(fields) = serde_json::to_value(vqt).unwrap() {
+                node.as_object_mut().unwrap().extend(fields);
+            }
+        }
+        Err(e) => node["error"] = serde_json::to_value(e).unwrap(),
     }
 }
 
 /// Recursive tree builder — returns nested serde_json::Value. Hard cap: 1000 nodes.
+/// With `units` (by tag ID), each Variable node also gets its current reading.
 pub async fn browse_tree(
     session: &Session,
     root: NodeId,
     max_depth: u32,
-    include_values: bool,
+    units: Option<&HashMap<String, String>>,
     count: &mut usize,
 ) -> serde_json::Value {
     if *count >= 1000 || max_depth == 0 {
@@ -397,22 +449,18 @@ pub async fn browse_tree(
                 "node_class": format!("{:?}", rr.node_class),
             });
 
-            if include_values && is_variable {
-                let result = session
-                    .read(
-                        &[make_read_value_id(rr.node_id.node_id.clone())],
-                        TimestampsToReturn::Source,
-                        0.0,
-                    )
-                    .await;
-                add_reading(&mut entry, reading_from_result(&node_id_str, result, ""));
+            if let (Some(units), true) = (units, is_variable) {
+                let units = units.get(&node_id_str).map_or("", String::as_str);
+                let reading =
+                    read_current(session, &node_id_str, rr.node_id.node_id.clone(), units).await;
+                add_reading(&mut entry, reading);
             }
 
             let subtree = Box::pin(browse_tree(
                 session,
                 rr.node_id.node_id.clone(),
                 max_depth - 1,
-                include_values,
+                units,
                 count,
             ))
             .await;

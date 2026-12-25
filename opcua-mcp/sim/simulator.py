@@ -2,7 +2,8 @@
 
 Not a general-purpose OPC-UA simulator — a fixed fixture for exercising
 opcua-mcp specifically. Pairs with topology.yaml in this directory: every
-tag_id declared there resolves to a real node below.
+tag_id declared there resolves to a real node below. The last two nodes aren't
+declared there: they show how a bad and an old reading come back.
 
 Usage:
     pip install -r requirements.txt
@@ -15,6 +16,8 @@ printed on startup, expected to be 2 for a fresh server):
     ns=2;s=Pump01.SpeedSetpoint   Double  0.0     writable (0-60, matches
                                                    topology.yaml's
                                                    write_permissions entry)
+    ns=2;s=Pump01.FailedSensor    Double          status BadSensorFailure
+    ns=2;s=Pump01.LastUsable      Double  4.2     status UncertainLastUsableValue
 
 FlowRate is historized (asyncua's historize_node_data_change) with a few
 seed data points written at startup, so read_tag_history has something real
@@ -23,7 +26,7 @@ to return instead of an empty set.
 
 import argparse
 import asyncio
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from asyncua import Server, ua
 from asyncua.common.node import Node
@@ -44,7 +47,7 @@ async def build_server(host: str, port: int) -> tuple[Server, Node]:
     objects = server.get_objects_node()
     pump = await objects.add_object(idx, "Pump01")
 
-    async def add(name: str, value) -> Node:
+    async def add(name: str, value: float | bool) -> Node:
         return await pump.add_variable_with_id(
             ua.NodeId(f"Pump01.{name}", idx),
             ua.QualifiedName(name, idx),
@@ -55,6 +58,19 @@ async def build_server(host: str, port: int) -> tuple[Server, Node]:
     await add("Running", True)
     setpoint = await add("SpeedSetpoint", 0.0)
     await setpoint.set_writable()
+
+    for name, value, status in (
+        ("FailedSensor", 0.0, ua.StatusCodes.BadSensorFailure),
+        ("LastUsable", 4.2, ua.StatusCodes.UncertainLastUsableValue),
+    ):
+        node = await add(name, value)
+        await node.write_data_value(
+            ua.DataValue(
+                ua.Variant.from_python(value),
+                ua.StatusCode(status),
+                SourceTimestamp=ua.DateTime(2026, 1, 1, tzinfo=timezone.utc),
+            )
+        )
 
     await server.historize_node_data_change(flow, period=timedelta(days=1), count=1000)
 

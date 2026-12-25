@@ -1,6 +1,6 @@
 # Plan: Return a full reading for each value in opcua-mcp's `get_node_tree`
 
-Issue: #38 · Status: accepted · Accepted: 2026-12-25
+Issue: #38 · Status: done · Accepted: 2026-12-25
 
 ## Intent
 With `include_values: true`, `get_node_tree` returns a bare `value` with no quality or timestamp.
@@ -93,3 +93,16 @@ Each issue is drafted for review before filing.
   the fields match `read_tag` for the same nodes. With values off, the output is identical to 1.1.0's.
 
 ## Changes during build
+- The CI fix merged first, as #39 (PR 40).
+- `CLAUDE.md`: the opcua-mcp test count, 36 to 39.
+- The simulator's two new nodes carry a fixed timestamp, 2026-01-01, so they look as old as they
+  are.
+
+Results, against the simulator, compared with the released 1.1.0:
+- `read_tag` returned the same output for a good, a boolean, a writable, a bad, an old and an unknown
+  node, and for an invalid ID.
+- The tree without values was identical (306 nodes).
+- With values, all 216 variables had a quality, no `value` changed, and the five simulator nodes
+  matched `read_tag` field for field.
+- `error` on a node was shown by unit test only. The simulator has no way to fail one read.
+- `fieldworks test-adapter`: 16 of 16.

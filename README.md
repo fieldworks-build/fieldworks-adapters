@@ -152,7 +152,7 @@ Use `browse` or `get_node_tree` to discover NodeIds on an unfamiliar server. Use
 | Tool | Description |
 |------|-------------|
 | `browse` | Browse child nodes from a starting NodeId with configurable depth (default 1, max 5) |
-| `get_node_tree` | Recursive nested address space dump from a root NodeId (default depth 3, hard cap 1000 nodes) |
+| `get_node_tree` | Recursive nested address space dump from a root NodeId (default depth 3, hard cap 1000 nodes). With `include_values`, each variable node also has the fields `read_tag` returns, or `error` if it can't be read |
 
 **`read_tag_history`** is fully implemented via OPC-UA HistoricalAccess. Returns `HISTORY_UNAVAILABLE` if the server does not expose history for the requested node.
 
