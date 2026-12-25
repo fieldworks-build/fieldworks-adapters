@@ -71,3 +71,40 @@ fn a_cached_value_is_uncertain_at_best() {
         assert_eq!(from_cache(cached).quality, expected);
     }
 }
+
+// ── Client ID (fieldworks-adapters#29) ────────────────────────────────────
+
+#[test]
+fn the_callers_client_id_is_used_exactly() {
+    let options = Some(json!({"client_id": "Line-3/adapter"}));
+    assert_eq!(client_id(&options, true), "Line-3/adapter");
+    assert_eq!(client_id(&options, false), "Line-3/adapter");
+}
+
+#[test]
+fn a_saved_session_keeps_a_fixed_default_id() {
+    // A new ID on every start would never find its session, and would leave
+    // one behind on the broker each time.
+    assert_eq!(client_id(&None, false), connection::FIXED_CLIENT_ID);
+    assert_eq!(client_id(&None, true), connection::default_client_id());
+    assert_ne!(client_id(&None, true), connection::FIXED_CLIENT_ID);
+}
+
+#[tokio::test]
+async fn connect_reports_a_closed_port_without_retrying() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let started = Instant::now();
+    let result = MqttMcpServer::new()
+        .connect(Parameters(ConnectParams {
+            host: "127.0.0.1".into(),
+            port,
+            timeout_ms: None,
+            options: None,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}

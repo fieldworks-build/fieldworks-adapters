@@ -376,3 +376,108 @@ async fn a_cancelled_call_releases_its_filter() {
     assert!(tokio::time::timeout(SHORT, call).await.is_err());
     assert_eq!(sent(), ["subscribe", "unsubscribe"]);
 }
+
+// ── Client ID and reconnecting (fieldworks-adapters#29) ───────────────────
+
+#[test]
+fn a_generated_client_id_is_one_every_broker_accepts() {
+    let id = new_client_id();
+    assert!(id.starts_with("fieldworks"), "{id}");
+    // MQTT 3.1.1 obliges brokers to accept 1-23 letters and digits.
+    assert!(id.len() <= 23, "{id}");
+    assert!(id.chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
+}
+
+#[test]
+fn client_ids_differ_but_the_default_stays_the_same() {
+    assert_ne!(new_client_id(), new_client_id());
+    assert_eq!(default_client_id(), default_client_id());
+}
+
+fn secs(s: f64) -> Duration {
+    Duration::from_secs_f64(s)
+}
+
+#[test]
+fn waits_grow_to_five_seconds_while_the_broker_is_unreachable() {
+    let mut r = Reconnect::default();
+    let now = Instant::now();
+    for wait in [0.0, 0.25, 0.5, 1.0, 2.0, 5.0, 5.0, 5.0] {
+        let d = r.dropped(now);
+        assert_eq!(d.wait, secs(wait));
+        assert!(!d.clash, "a failed connect is not a clash");
+    }
+}
+
+#[test]
+fn a_short_connection_does_not_reset_the_wait_and_a_long_one_does() {
+    let mut r = Reconnect::default();
+    let mut now = Instant::now();
+    for wait in [0.0, 0.25, 0.5, 1.0, 2.0, 5.0, 5.0] {
+        r.connected(now);
+        now += secs(6.0);
+        assert_eq!(r.dropped(now).wait, secs(wait));
+    }
+    r.connected(now);
+    now += secs(10.0);
+    let d = r.dropped(now);
+    assert_eq!((d.wait, d.clash), (Duration::ZERO, false));
+    assert_eq!(r.dropped(now).wait, secs(0.25));
+}
+
+#[test]
+fn three_short_connections_in_a_row_look_like_a_clash() {
+    let mut r = Reconnect::default();
+    let now = Instant::now();
+    let short = |r: &mut Reconnect| {
+        r.connected(now);
+        let d = r.dropped(now + secs(1.0));
+        (d.clash, d.warn)
+    };
+    assert_eq!(short(&mut r), (false, false));
+    assert_eq!(short(&mut r), (false, false));
+    assert_eq!(short(&mut r), (true, true));
+    // Still a clash, but only one warning.
+    assert_eq!(short(&mut r), (true, false));
+    // The broker being unreachable breaks the run.
+    assert!(!r.dropped(now).clash);
+    assert_eq!(short(&mut r), (false, false));
+}
+
+/// A broker that accepts every client and drops it at once, as one does to the
+/// loser of a client ID clash.
+#[tokio::test]
+async fn the_event_loop_backs_off_and_names_the_client_id() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connects = Arc::new(AtomicUsize::new(0));
+    let counter = connects.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = socket.read(&mut [0u8; 256]).await;
+            let _ = socket.write_all(&[0x20, 2, 0, 0]).await; // CONNACK, accepted
+        }
+    });
+
+    let options = rumqttc::MqttOptions::new("pump-room", "127.0.0.1", port);
+    let (_client, event_loop) = AsyncClient::new(options, 8);
+    let last_error = Arc::new(Mutex::new(None));
+    let task = tokio::spawn(run_event_loop(
+        event_loop,
+        Arc::default(),
+        broadcast::channel(8).0,
+        watch::channel(ConnStatus::Connecting).0,
+        last_error.clone(),
+    ));
+    // Connects at 0 s, 0 s and 0.25 s; the fourth is due at 0.75 s.
+    tokio::time::sleep(secs(0.5)).await;
+    task.abort();
+    assert_eq!(connects.load(Ordering::SeqCst), 3);
+    let error = last_error.lock().unwrap().clone().unwrap();
+    assert!(error.contains("client ID 'pump-room'"), "{error}");
+}

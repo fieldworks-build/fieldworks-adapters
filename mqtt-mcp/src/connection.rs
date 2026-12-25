@@ -4,7 +4,7 @@ use rumqttc::{AsyncClient, ClientError, Event, EventLoop, Packet, QoS};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, watch};
@@ -274,6 +274,50 @@ pub struct MqttConnection {
     pub topology: TopologyConfig,
 }
 
+// ── Client ID ─────────────────────────────────────────────────────────────────
+
+/// The client ID every instance used by default before fieldworks-adapters#29.
+pub const FIXED_CLIENT_ID: &str = "fieldworks-mqtt-mcp";
+
+/// A new client ID.
+pub fn new_client_id() -> String {
+    FIXED_CLIENT_ID.to_string()
+}
+
+/// This process's client ID, for a caller that doesn't set one.
+pub fn default_client_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(new_client_id)
+}
+
+// ── Reconnecting ──────────────────────────────────────────────────────────────
+
+/// How to wait before reconnecting, and whether the drops look like a clash.
+#[derive(Default)]
+pub struct Reconnect {}
+
+/// What to do about one dropped or failed connection.
+#[derive(Debug, PartialEq)]
+pub struct Dropped {
+    pub wait: Duration,
+    /// Another client may be using this ID.
+    pub clash: bool,
+    /// `clash` has just become true.
+    pub warn: bool,
+}
+
+impl Reconnect {
+    pub fn connected(&mut self, _now: Instant) {}
+
+    pub fn dropped(&mut self, _now: Instant) -> Dropped {
+        Dropped {
+            wait: Duration::ZERO,
+            clash: false,
+            warn: false,
+        }
+    }
+}
+
 // ── Event loop task ───────────────────────────────────────────────────────────
 
 /// Runs in a background tokio task. Drives the rumqttc event loop and:
@@ -287,9 +331,12 @@ pub async fn run_event_loop(
     status_tx: watch::Sender<ConnStatus>,
     last_error: Arc<Mutex<Option<String>>>,
 ) {
+    let client_id = event_loop.mqtt_options.client_id();
+    let mut reconnect = Reconnect::default();
     loop {
         match event_loop.poll().await {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                reconnect.connected(Instant::now());
                 let _ = status_tx.send(ConnStatus::Connected);
                 tracing::info!("mqtt: connected");
             }
@@ -315,11 +362,21 @@ pub async fn run_event_loop(
                 tracing::info!("mqtt: disconnected by broker");
             }
             Err(e) => {
-                let msg = e.to_string();
-                tracing::warn!("mqtt event loop error: {msg}");
+                let mut msg = e.to_string();
+                let dropped = reconnect.dropped(Instant::now());
+                if dropped.clash {
+                    msg = format!(
+                        "{msg}; the connection keeps dropping, another client may be using \
+                         client ID '{client_id}'"
+                    );
+                }
+                if dropped.warn || !dropped.clash {
+                    tracing::warn!("mqtt event loop error: {msg}");
+                }
                 let _ = status_tx.send(ConnStatus::Error(msg.clone()));
                 *last_error.lock().unwrap() = Some(msg);
-                // rumqttc auto-reconnects; keep polling
+                // The next poll reconnects.
+                tokio::time::sleep(dropped.wait).await;
             }
             _ => {}
         }

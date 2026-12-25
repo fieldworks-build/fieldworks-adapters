@@ -229,7 +229,12 @@ impl MqttMcpServer {
         }
 
         // Build MqttOptions from params + options blob.
-        let client_id = opt_str(&options, "client_id").unwrap_or("fieldworks-mqtt-mcp");
+        let clean_session = options
+            .as_ref()
+            .and_then(|o| o.get("clean_session"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let client_id = client_id(&options, clean_session);
         let mut mqtt_opts = MqttOptions::new(client_id, &host, port);
 
         let keep_alive = options
@@ -239,11 +244,6 @@ impl MqttMcpServer {
             .unwrap_or(60);
         mqtt_opts.set_keep_alive(Duration::from_secs(keep_alive));
 
-        let clean_session = options
-            .as_ref()
-            .and_then(|o| o.get("clean_session"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
         mqtt_opts.set_clean_session(clean_session);
 
         if let (Some(u), Some(p)) = (opt_str(&options, "username"), opt_str(&options, "password")) {
@@ -771,6 +771,11 @@ impl ServerHandler for MqttMcpServer {
 }
 
 // ── Option helpers ────────────────────────────────────────────────────────────
+
+/// The caller's `client_id`, or a default.
+fn client_id(options: &Option<serde_json::Value>, _clean_session: bool) -> &str {
+    opt_str(options, "client_id").unwrap_or(connection::default_client_id())
+}
 
 fn opt_str<'a>(options: &'a Option<serde_json::Value>, key: &str) -> Option<&'a str> {
     options.as_ref()?.get(key)?.as_str()
