@@ -15,7 +15,7 @@ This is a framework component — no waterworks-specific imports, no hardcoded p
 
 **Contract changes cross repos.** The tool surface, VQT envelope and error codes are defined in fieldworks-spec Part I and checked by fieldworks-core's `fieldworks test-adapter`. A change to any of them needs linked issues in those repos; each repo's plan covers its own part.
 
-The skills and hooks come from the `dev-workflow` plugin, which `.claude/settings.json` enables. Install it once per machine: `claude plugin marketplace add smslavin/dev-workflow`, then `claude plugin install dev-workflow@dev-workflow`. Its hooks read `.claude/workflow.json`: rustfmt runs on every edited `.rs`, and `target/` is never edited. Tests live in `#[cfg(test)]` modules next to the code, so the test lock is a diff check the `fix-bug` skill runs, not a hook.
+The skills and hooks come from the `dev-workflow` plugin, which `.claude/settings.json` enables. Install it once per machine: `claude plugin marketplace add smslavin/dev-workflow`, then `claude plugin install dev-workflow@dev-workflow`. Its hooks read `.claude/workflow.json`: rustfmt runs on every edited `.rs`, and `target/` is never edited. Unit tests live in a sibling file (`connection.rs` declares `#[cfg(test)] mod tests;`, the body is `connection/tests.rs`; a `lib.rs` uses `src/tests.rs`), and those files can't be edited while `.claude/state/tests-locked` exists. Put new tests there, never inline.
 
 ## Building
 
