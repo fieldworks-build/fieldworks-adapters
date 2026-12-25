@@ -45,14 +45,16 @@ After a dropped connection the first retry is immediate, then the waits grow to 
 
 ## Retained values and quality
 
-A broker keeps the last retained message on a topic and sends it to every new subscriber, however old it is. MQTT 3.1.1 doesn't say when it was published. So a value the adapter has only from a retained message is reported as `uncertain`, not `good`:
+A broker keeps the last retained message on a topic and sends it to every new subscriber, however old it is. MQTT 3.1.1 doesn't say when it was published. So a value the adapter has only from a retained message is reported as `uncertain` with `stale: true`, not `good`. A live message has `stale: false`:
 
-- `read_tag` waits up to 3 seconds for the publisher after a retained message arrives, then returns the retained value as `uncertain`. A live message is returned at once.
-- `scan` reports a topic as `uncertain`, with `retain: true`, if nothing was published to it during the scan.
+- `read_tag` waits up to 3 seconds for the publisher after a retained message arrives, then returns the retained value as `uncertain` and stale. A live message is returned at once.
+- `scan` reports a topic as `uncertain`, with `stale: true` and `retain: true`, if nothing was published to it during the scan.
 
 A quality of `uncertain` or `bad` in a JSON payload is never raised. A payload's own `timestamp` is passed on; without one, `timestamp` is the time the adapter received the message, which says nothing about a retained value's age.
 
-A device that publishes only on change, or less often than every 3 seconds, can read `uncertain` while healthy.
+A gateway that republishes an old value sends it as a new message, so the adapter takes it as live. To prevent that, the gateway can put `"stale": true` in its JSON payload. A payload's `"stale": false` changes nothing.
+
+A device that publishes only on change, or less often than every 3 seconds, can read `uncertain` and stale while healthy.
 
 ## Optional topology.yaml
 

@@ -250,6 +250,39 @@ fn a_retained_payload_keeps_its_timestamp_and_never_gains_quality() {
     }
 }
 
+// ── Old readings (fieldworks-adapters#35) ─────────────────────────────────
+
+#[test]
+fn only_a_live_message_is_not_stale() {
+    for payload in [
+        "42.5",
+        "on",
+        "text",
+        r#"{"value": 7, "quality": "uncertain"}"#,
+    ] {
+        assert_eq!(msg("t", payload, false).to_vqt().stale, Some(false));
+        assert_eq!(msg("t", payload, true).to_vqt().stale, Some(true));
+    }
+}
+
+#[test]
+fn a_publisher_can_say_its_value_is_old() {
+    let vqt = msg("t", r#"{"value": 7, "stale": true}"#, false).to_vqt();
+    assert_eq!((vqt.quality, vqt.stale), (Quality::Uncertain, Some(true)));
+}
+
+#[test]
+fn a_publisher_cannot_make_a_retained_value_current() {
+    let vqt = msg("t", r#"{"value": 7, "stale": false}"#, true).to_vqt();
+    assert_eq!((vqt.quality, vqt.stale), (Quality::Uncertain, Some(true)));
+}
+
+#[test]
+fn a_stale_that_is_not_a_boolean_is_ignored() {
+    let vqt = msg("t", r#"{"value": 7, "stale": "yes"}"#, false).to_vqt();
+    assert_eq!((vqt.quality, vqt.stale), (Quality::Good, Some(false)));
+}
+
 #[tokio::test]
 async fn a_read_prefers_the_live_message_to_the_retained_one() {
     let (tx, mut rx) = broadcast::channel(16);

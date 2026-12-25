@@ -1,6 +1,6 @@
 # Plan: Say when a reading is old with an optional `stale` field
 
-Issue: #35 · Status: accepted · Accepted: 2026-12-25
+Issue: #35 · Status: done · Accepted: 2026-12-25
 
 ## Intent
 `uncertain` covers both an old value and a live, doubtful one. Adapters report the optional
@@ -91,3 +91,7 @@ stopped signal from a fault in progress.
 - mqtt-mcp 1.0.8 still installs from crates.io after core 2.0.0 is out (checked at release).
 
 ## Changes during build
+- modbus-mcp's `scan` entries carry values, so they get `stale: false` too. The table's "every
+  read" covers them, but the file list named only `read_tag`.
+- Core's `ScanEntry` gets the field, to match the spec. No adapter builds that type.
+- `Vqt::mark_live()` added beside `mark_stale()`, so adapters don't set the field by hand.

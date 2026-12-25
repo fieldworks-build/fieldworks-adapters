@@ -53,9 +53,9 @@ CI runs the unit job (what `scripts/verify.sh` runs) and the conformance job on 
 | Crate | Status |
 |---|---|
 | `fieldworks-adapter-core` | Complete — shared types, VQT envelope, `FieldworksAdapter` trait |
-| `mqtt-mcp` | Complete — MQTT v3.1.1/v5.0, 56 unit tests |
-| `opcua-mcp` | Complete — OPC-UA via async-opcua 0.18, 33 unit tests. `sim/` has a fixture asyncua server for local/CI testing |
-| `modbus-mcp` | Complete — Modbus TCP via tokio-modbus 0.17, 46 unit tests. `sim/` has a fixture pymodbus simulator for local/CI testing |
+| `mqtt-mcp` | Complete — MQTT v3.1.1/v5.0, 60 unit tests |
+| `opcua-mcp` | Complete — OPC-UA via async-opcua 0.18, 36 unit tests. `sim/` has a fixture asyncua server for local/CI testing |
+| `modbus-mcp` | Complete — Modbus TCP via tokio-modbus 0.17, 47 unit tests. `sim/` has a fixture pymodbus simulator for local/CI testing |
 | `dnp3-mcp` | Stub — deferred, no viable OSS Rust DNP3 crate exists (see fieldworks-adapters#6) |
 | `ethernetip-mcp` | Stub |
 | `aveva-mcp` | Stub |
@@ -93,6 +93,7 @@ All data reads return this shape. Never return raw values without it.
 ```
 
 - Quality: `good` | `uncertain` | `bad`
+- `stale` (optional boolean): `true` for an old value, `false` for one known to be current, left out when the adapter can't tell. Never guess `false`. Never `true` with `good`: use `Vqt::mark_stale()`
 - Timestamps: always UTC ISO 8601, millisecond precision
 - Units: engineering units string, empty string if unitless
 

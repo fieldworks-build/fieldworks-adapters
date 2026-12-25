@@ -33,8 +33,11 @@ pub enum WriteValue {
 // ── VQT envelope ─────────────────────────────────────────────────────────────
 
 /// The primary response envelope for all data operations.
-/// Every tool that returns tag data returns this shape.
+/// Every tool that returns tag data returns this shape. Build one with
+/// [`Vqt::new`]: the struct is non-exhaustive, so that another optional field
+/// doesn't break the crates that use it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Vqt {
     pub tag_id: String,
     pub value: TagValue,
@@ -43,6 +46,48 @@ pub struct Vqt {
     pub timestamp: String,
     /// Engineering units string (e.g. "degC", "bar", "m3/h"). Empty if unitless.
     pub units: String,
+    /// Whether the value is old: `true` if it was not received from the source
+    /// during this read, `false` if it is known to be current. `None`, left out
+    /// of the JSON, when the adapter can't tell. Never guess `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
+}
+
+impl Vqt {
+    /// A VQT that doesn't say whether its value is old.
+    pub fn new(
+        tag_id: impl Into<String>,
+        value: TagValue,
+        quality: Quality,
+        timestamp: impl Into<String>,
+        units: impl Into<String>,
+    ) -> Self {
+        Self {
+            tag_id: tag_id.into(),
+            value,
+            quality,
+            timestamp: timestamp.into(),
+            units: units.into(),
+            stale: None,
+        }
+    }
+
+    /// Mark the value as old. An old value is never good, so good becomes
+    /// uncertain. Uncertain and bad stay as they are.
+    pub fn mark_stale(mut self) -> Self {
+        self.stale = Some(true);
+        if self.quality == Quality::Good {
+            self.quality = Quality::Uncertain;
+        }
+        self
+    }
+
+    /// Mark the value as known to be current. Quality is unchanged: a live
+    /// value can still be doubtful.
+    pub fn mark_live(mut self) -> Self {
+        self.stale = Some(false);
+        self
+    }
 }
 
 /// Confirmation returned by write_tag. Extends VQT with audit fields.
@@ -142,6 +187,9 @@ pub struct ScanEntry {
     pub last_value: Option<TagValue>,
     pub quality: Quality,
     pub timestamp: Option<String>,
+    /// As in [`Vqt::stale`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
 }
 
 // ── Conformance trait ─────────────────────────────────────────────────────────

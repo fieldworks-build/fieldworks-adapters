@@ -28,12 +28,18 @@ All data reads across FieldWorks adapters return a VQT — Value, Quality, Times
 
 Quality is `good`, `uncertain`, or `bad`. Timestamps are always UTC ISO 8601 at millisecond precision.
 
+A reading may also carry `stale`: `true` if the value is old, meaning it was not received from the source during this read, or `false` if it is known to be current. It is left out when the adapter can't tell. A stale value is never `good`. An `uncertain` value with `stale: false` is live but doubtful, so it may show a fault in progress.
+
 ## Usage
 
 ```toml
 [dependencies]
-fieldworks-adapter-core = "1.0"
+fieldworks-adapter-core = "2.0"
 ```
+
+Build a reading with `Vqt::new(tag_id, value, quality, timestamp, units)`, then `.mark_stale()` or `.mark_live()` if the adapter knows which it is.
+
+**Upgrading from 1.x:** `Vqt` gained the optional `stale` field and is now `#[non_exhaustive]`, so replace struct literals with `Vqt::new()`. `ScanEntry` gained `stale` too.
 
 This crate is a library only — it has no adapter behavior of its own. See [mqtt-mcp](https://crates.io/crates/mqtt-mcp) or [opcua-mcp](https://crates.io/crates/opcua-mcp) for runnable MCP servers built on it.
 

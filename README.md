@@ -49,6 +49,16 @@ All data reads return a VQT — Value, Quality, Timestamp:
 
 Quality is `good`, `uncertain`, or `bad`. Timestamps are always UTC ISO 8601 at millisecond precision.
 
+A reading may also carry `stale`: `true` if the value is old, meaning it was not received from the source during this read, or `false` if it is known to be current. It is left out when the adapter can't tell. A stale value is never `good`. An `uncertain` value with `stale: false` is live but doubtful, so it may show a fault in progress.
+
+| Adapter | `stale: true` | `stale: false` | left out |
+|---|---|---|---|
+| mqtt-mcp | retained or cached value, or the payload says so | live message | never |
+| opcua-mcp | the server's status says it is the last usable value | the status says a live value is at or past a limit | every other status |
+| modbus-mcp | never | every read | never |
+
+Values from `read_tag_history` leave it out.
+
 ## mqtt-mcp
 
 The reference implementation. Connects to any MQTT v3.1.1 or v5.0 broker.

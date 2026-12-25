@@ -4,7 +4,8 @@ use crate::connection::{
     browse_flat, browse_tree, data_value_to_vqt, establish_session, extract_history_data,
     is_node_id_unknown, load_topology, log_write_audit, make_history_read_details,
     make_history_value_id, make_opc_write_value, make_read_value_id, map_write_status_code,
-    now_iso, parse_node_id, topology_tag_to_descriptor, validate_write, OpcUaConnection,
+    now_iso, parse_node_id, read_to_vqt, topology_tag_to_descriptor, validate_write,
+    OpcUaConnection,
 };
 use async_opcua::{
     client::IdentityToken,
@@ -458,7 +459,7 @@ impl OpcUaMcpServer {
                 tag_id: Some(p.tag_id),
             })),
             Some(dv) => Ok(CallToolResult::structured(
-                serde_json::to_value(data_value_to_vqt(&p.tag_id, &dv, &units)).unwrap(),
+                serde_json::to_value(read_to_vqt(&p.tag_id, &dv, &units)).unwrap(),
             )),
             None => Ok(fw_error(AdapterError {
                 code: ErrorCode::TagNotFound,

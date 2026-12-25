@@ -32,23 +32,18 @@ pub struct ReceivedMessage {
 
 impl ReceivedMessage {
     /// The message as a VQT. A retained message is the broker's stored copy, of
-    /// unknown age, so it is never better than uncertain.
+    /// unknown age, so it is stale. Any other message is live, unless its
+    /// payload says the value is old.
     pub fn to_vqt(&self) -> Vqt {
         let vqt = parse_mqtt_payload(&self.topic, &self.payload, &self.timestamp);
         if self.retain {
-            possibly_stale(vqt)
+            vqt.mark_stale()
+        } else if vqt.stale.is_none() {
+            vqt.mark_live()
         } else {
             vqt
         }
     }
-}
-
-/// Lower a good value to uncertain. Uncertain and bad stay as they are.
-pub fn possibly_stale(mut vqt: Vqt) -> Vqt {
-    if vqt.quality == Quality::Good {
-        vqt.quality = Quality::Uncertain;
-    }
-    vqt
 }
 
 // ── Reading from the broadcast channel ────────────────────────────────────────
@@ -615,7 +610,8 @@ pub async fn run_event_loop(
 ///
 /// Supported payload formats (tried in order):
 /// 1. JSON object with a `"value"` key:
-///    `{"value": 42.3, "quality": "good", "timestamp": "...", "units": "bar"}`
+///    `{"value": 42.3, "quality": "good", "timestamp": "...", "units": "bar"}`,
+///    plus `"stale": true` from a publisher whose own value is old
 /// 2. Raw float string: `"42.3"`
 /// 3. Raw bool-like string: `"true"`, `"false"`, `"1"`, `"0"`, `"on"`, `"off"`, …
 /// 4. Arbitrary string (falls through as TagValue::Text).
@@ -639,57 +635,28 @@ pub fn parse_mqtt_payload(topic: &str, payload: &str, timestamp: &str) -> Vqt {
                 .and_then(|u| u.as_str())
                 .unwrap_or("")
                 .to_string();
-            return Vqt {
-                tag_id: topic.to_string(),
-                value,
-                quality,
-                timestamp: ts,
-                units,
+            let vqt = Vqt::new(topic, value, quality, ts, units);
+            // Only `true` counts. A publisher's `false` can't show that a
+            // retained copy of its message is current.
+            return if json.get("stale") == Some(&serde_json::Value::Bool(true)) {
+                vqt.mark_stale()
+            } else {
+                vqt
             };
         }
     }
 
     let s = payload.trim();
-
-    if let Ok(f) = s.parse::<f64>() {
-        return Vqt {
-            tag_id: topic.to_string(),
-            value: TagValue::Float(f),
-            quality: Quality::Good,
-            timestamp: timestamp.to_string(),
-            units: String::new(),
-        };
-    }
-
-    match s.to_ascii_lowercase().as_str() {
-        "true" | "1" | "on" | "open" | "active" | "high" => {
-            return Vqt {
-                tag_id: topic.to_string(),
-                value: TagValue::Bool(true),
-                quality: Quality::Good,
-                timestamp: timestamp.to_string(),
-                units: String::new(),
-            };
+    let value = if let Ok(f) = s.parse::<f64>() {
+        TagValue::Float(f)
+    } else {
+        match s.to_ascii_lowercase().as_str() {
+            "true" | "1" | "on" | "open" | "active" | "high" => TagValue::Bool(true),
+            "false" | "0" | "off" | "closed" | "inactive" | "low" => TagValue::Bool(false),
+            _ => TagValue::Text(payload.to_string()),
         }
-        "false" | "0" | "off" | "closed" | "inactive" | "low" => {
-            return Vqt {
-                tag_id: topic.to_string(),
-                value: TagValue::Bool(false),
-                quality: Quality::Good,
-                timestamp: timestamp.to_string(),
-                units: String::new(),
-            };
-        }
-        _ => {}
-    }
-
-    Vqt {
-        tag_id: topic.to_string(),
-        value: TagValue::Text(payload.to_string()),
-        quality: Quality::Good,
-        timestamp: timestamp.to_string(),
-        units: String::new(),
-    }
+    };
+    Vqt::new(topic, value, Quality::Good, timestamp, "")
 }
 
 fn json_to_tag_value(v: &serde_json::Value, fallback: &str) -> TagValue {

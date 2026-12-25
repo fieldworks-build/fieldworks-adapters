@@ -19,6 +19,22 @@ use tokio::net::lookup_host;
 use tokio_modbus::client::{tcp, Client, Reader, Writer};
 use tokio_modbus::Slave;
 
+/// One `scan` result. Every scan polls the device, so the value is current.
+fn scan_entry(
+    register_type: &str,
+    address: u32,
+    value: impl serde::Serialize,
+    timestamp: &str,
+) -> serde_json::Value {
+    json!({
+        "tag_id": format!("{register_type}:{address}"),
+        "value": value,
+        "quality": "good",
+        "timestamp": timestamp,
+        "stale": false,
+    })
+}
+
 // ── Parameter structs ─────────────────────────────────────────────────────────
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -526,14 +542,7 @@ impl ModbusMcpServer {
                 words
                     .into_iter()
                     .enumerate()
-                    .map(|(i, w)| {
-                        json!({
-                            "tag_id": format!("holding:{}", start_address as u32 + i as u32),
-                            "value": w,
-                            "quality": "good",
-                            "timestamp": ts,
-                        })
-                    })
+                    .map(|(i, w)| scan_entry("holding", start_address as u32 + i as u32, w, &ts))
                     .collect()
             }),
             "input" => timed(
@@ -547,14 +556,7 @@ impl ModbusMcpServer {
                 words
                     .into_iter()
                     .enumerate()
-                    .map(|(i, w)| {
-                        json!({
-                            "tag_id": format!("input:{}", start_address as u32 + i as u32),
-                            "value": w,
-                            "quality": "good",
-                            "timestamp": ts,
-                        })
-                    })
+                    .map(|(i, w)| scan_entry("input", start_address as u32 + i as u32, w, &ts))
                     .collect()
             }),
             "coil" => timed(
@@ -567,14 +569,7 @@ impl ModbusMcpServer {
             .map(|bits| {
                 bits.into_iter()
                     .enumerate()
-                    .map(|(i, b)| {
-                        json!({
-                            "tag_id": format!("coil:{}", start_address as u32 + i as u32),
-                            "value": b,
-                            "quality": "good",
-                            "timestamp": ts,
-                        })
-                    })
+                    .map(|(i, b)| scan_entry("coil", start_address as u32 + i as u32, b, &ts))
                     .collect()
             }),
             "discrete" => timed(
@@ -587,14 +582,7 @@ impl ModbusMcpServer {
             .map(|bits| {
                 bits.into_iter()
                     .enumerate()
-                    .map(|(i, b)| {
-                        json!({
-                            "tag_id": format!("discrete:{}", start_address as u32 + i as u32),
-                            "value": b,
-                            "quality": "good",
-                            "timestamp": ts,
-                        })
-                    })
+                    .map(|(i, b)| scan_entry("discrete", start_address as u32 + i as u32, b, &ts))
                     .collect()
             }),
             other => {
@@ -665,13 +653,8 @@ impl ModbusMcpServer {
 
         match result {
             Ok(value) => {
-                let vqt = Vqt {
-                    tag_id: tag_id.clone(),
-                    value,
-                    quality: Quality::Good,
-                    timestamp: ts,
-                    units,
-                };
+                // Every read polls the device, so the value is current.
+                let vqt = Vqt::new(tag_id, value, Quality::Good, ts, units).mark_live();
                 Ok(CallToolResult::structured(
                     serde_json::to_value(&vqt).unwrap(),
                 ))
