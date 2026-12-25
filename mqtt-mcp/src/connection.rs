@@ -3,7 +3,8 @@ use fieldworks_adapter_core::*;
 use rumqttc::{AsyncClient, ClientError, Event, EventLoop, Packet, QoS};
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{hash_map::RandomState, HashMap},
+    hash::{BuildHasher, Hasher},
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, Instant},
 };
@@ -277,11 +278,17 @@ pub struct MqttConnection {
 // ── Client ID ─────────────────────────────────────────────────────────────────
 
 /// The client ID every instance used by default before fieldworks-adapters#29.
+/// Still the default with `clean_session: false`: the broker files a saved
+/// session under its client ID, so a new one each start would never find it.
 pub const FIXED_CLIENT_ID: &str = "fieldworks-mqtt-mcp";
 
-/// A new client ID.
+/// A new client ID. A broker drops a client when another connects with the same
+/// ID, so two instances must not share one. 18 letters and digits: MQTT 3.1.1
+/// only obliges brokers to accept up to 23 of them.
 pub fn new_client_id() -> String {
-    FIXED_CLIENT_ID.to_string()
+    // The standard library seeds each RandomState from the operating system.
+    let random = RandomState::new().build_hasher().finish();
+    format!("fieldworks{:08x}", random as u32)
 }
 
 /// This process's client ID, for a caller that doesn't set one.
@@ -292,9 +299,31 @@ pub fn default_client_id() -> &'static str {
 
 // ── Reconnecting ──────────────────────────────────────────────────────────────
 
-/// How to wait before reconnecting, and whether the drops look like a clash.
+/// Waits before each reconnect in a row; the last one repeats.
+const RECONNECT_WAITS: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+/// A connection that lasted this long was a working one.
+const STABLE: Duration = Duration::from_secs(10);
+/// This many short connections in a row look like a client ID clash.
+const CLASH_DROPS: u32 = 3;
+
+/// How long to wait before reconnecting, and whether the drops look like two
+/// clients taking one ID from each other.
+///
+/// Only a connection that lasts resets the wait. In a clash every connect
+/// succeeds, so resetting on success would keep the loop tight.
 #[derive(Default)]
-pub struct Reconnect {}
+pub struct Reconnect {
+    connected_at: Option<Instant>,
+    drops: usize,
+    short_connections: u32,
+}
 
 /// What to do about one dropped or failed connection.
 #[derive(Debug, PartialEq)]
@@ -307,13 +336,23 @@ pub struct Dropped {
 }
 
 impl Reconnect {
-    pub fn connected(&mut self, _now: Instant) {}
+    pub fn connected(&mut self, now: Instant) {
+        self.connected_at = Some(now);
+    }
 
-    pub fn dropped(&mut self, _now: Instant) -> Dropped {
+    /// A connection dropped, or an attempt to connect failed.
+    pub fn dropped(&mut self, now: Instant) -> Dropped {
+        match self.connected_at.take() {
+            Some(at) if now.duration_since(at) >= STABLE => *self = Self::default(),
+            Some(_) => self.short_connections += 1,
+            None => self.short_connections = 0,
+        }
+        let wait = RECONNECT_WAITS[self.drops.min(RECONNECT_WAITS.len() - 1)];
+        self.drops += 1;
         Dropped {
-            wait: Duration::ZERO,
-            clash: false,
-            warn: false,
+            wait,
+            clash: self.short_connections >= CLASH_DROPS,
+            warn: self.short_connections == CLASH_DROPS,
         }
     }
 }
@@ -324,6 +363,7 @@ impl Reconnect {
 /// - Signals ConnAck via the watch channel so connect() can wait for confirmation.
 /// - Updates the topic cache on every incoming PUBLISH.
 /// - Broadcasts each incoming PUBLISH to all active read_tag / scan receivers.
+/// - Reconnects after a drop, waiting longer each time (see `Reconnect`).
 pub async fn run_event_loop(
     mut event_loop: EventLoop,
     cache: Arc<RwLock<HashMap<String, Vqt>>>,
@@ -370,6 +410,7 @@ pub async fn run_event_loop(
                          client ID '{client_id}'"
                     );
                 }
+                // Once per clash: it can go on for as long as both clients run.
                 if dropped.warn || !dropped.clash {
                     tracing::warn!("mqtt event loop error: {msg}");
                 }

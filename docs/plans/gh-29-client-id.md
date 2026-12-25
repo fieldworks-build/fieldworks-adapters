@@ -1,6 +1,6 @@
 # Plan: Let mqtt-mcp instances share a broker
 
-Issue: #29 · Status: accepted · Accepted: 2026-12-25
+Issue: #29 · Status: done · Accepted: 2026-12-25
 
 ## Intent
 Two mqtt-mcp instances with default settings can use the same broker without disconnecting each
@@ -113,4 +113,11 @@ A release is separate and yours to call. It could go out with #28 as 1.0.8.
 - `scripts/verify.sh` ends with `VERIFY OK`.
 
 ## Changes during build
-(Empty when the plan is written. Add a line when implementation departs from the plan.)
+- Seven of the nine new tests failed first. The other two cover behaviour that was already right:
+  an ID the caller sets is used exactly, and `connect` to a closed port fails at once.
+- One test runs the event loop against a fake broker that accepts and drops every connection:
+  354 connections in half a second before, 3 after.
+- Against Mosquitto: two default instances, 40 of 40 writes arrived with no takeovers. Two
+  instances given one ID, 13 takeovers in 20 s, and both named the ID in `last_error`. After a
+  6 s outage the adapter reconnected 2.6 s after the broker came back. `test-adapter` passed
+  while other instances used the same broker, with one skip (INVALID_VALUE) as in CI.

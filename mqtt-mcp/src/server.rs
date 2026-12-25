@@ -33,7 +33,9 @@ struct ConnectParams {
     timeout_ms: Option<u32>,
     #[schemars(description = "Protocol-specific options object. Supported keys: \
         client_id (string), username (string), password (string), \
-        keep_alive_secs (integer), clean_session (bool).")]
+        keep_alive_secs (integer), clean_session (bool). \
+        client_id must be unique on the broker; the default is, so set it only if the broker \
+        restricts client IDs or clean_session is false.")]
     options: Option<serde_json::Value>,
 }
 
@@ -773,8 +775,12 @@ impl ServerHandler for MqttMcpServer {
 // ── Option helpers ────────────────────────────────────────────────────────────
 
 /// The caller's `client_id`, or a default.
-fn client_id(options: &Option<serde_json::Value>, _clean_session: bool) -> &str {
-    opt_str(options, "client_id").unwrap_or(connection::default_client_id())
+fn client_id(options: &Option<serde_json::Value>, clean_session: bool) -> &str {
+    opt_str(options, "client_id").unwrap_or(if clean_session {
+        connection::default_client_id()
+    } else {
+        connection::FIXED_CLIENT_ID
+    })
 }
 
 fn opt_str<'a>(options: &'a Option<serde_json::Value>, key: &str) -> Option<&'a str> {
