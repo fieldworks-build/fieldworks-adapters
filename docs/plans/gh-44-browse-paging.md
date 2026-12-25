@@ -1,6 +1,6 @@
 # Plan: Return every child in `browse` and `get_node_tree`
 
-Issue: #44 · Status: accepted · Accepted: 2026-12-25
+Issue: #44 · Status: done · Accepted: 2026-12-25
 
 ## Intent
 opcua-mcp returns at most 500 children of a node and doesn't say that any are missing. Both tools
@@ -99,3 +99,19 @@ Each issue is drafted for review before filing.
   - without the large folder, the output is the same as before, apart from `browse`'s new field
 
 ## Changes during build
+- `truncated` is also true when the limit cut a node's children but the total stayed under 1000. A
+  second link to the same node, dropped in the tree, can cause that.
+- If a later page fails for the starting node, the call fails. There is no node to put
+  `children_error` on.
+
+Results, with the build before this change as the baseline:
+- Folder of 600: both tools returned all 600, `truncated: false`.
+- Folder of 1200: both returned exactly 1000, `truncated: true`. 105 browses in a row each gave
+  1000. 1.1.1 gave 500, and 0 from the 101st on.
+- A starting node that doesn't exist: `TAG_NOT_FOUND` from both. A server stopped before or during
+  the call: `CONNECTION_ERROR` from both, at once.
+- A link to a deleted node gave `children_error` on that node in both tools. The simulator can't do
+  this, so a scratch server did.
+- Default simulator: trees and `browse` entries were the same as before. The comparison left out
+  timestamps and the server's own status values, which change by themselves.
+- `fieldworks test-adapter`: 16 of 16.
