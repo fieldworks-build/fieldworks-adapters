@@ -3,14 +3,18 @@ use async_opcua::{
     types::{
         AttributeId, BrowseDescription, BrowseDirection, DataValue, DateTime, EndpointDescription,
         HistoryData, HistoryReadValueId, MessageSecurityMode, NodeClass, NodeId, QualifiedName,
-        ReadRawModifiedDetails, ReadValueId, StatusCode, TimestampsToReturn, UserTokenPolicy,
-        Variant, WriteValue as OpcWriteValue,
+        ReadRawModifiedDetails, ReadValueId, ReferenceDescription, StatusCode, TimestampsToReturn,
+        UserTokenPolicy, Variant, WriteValue as OpcWriteValue,
     },
 };
 use chrono::{SecondsFormat, Utc};
 use fieldworks_adapter_core::*;
 use serde::Deserialize;
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 use tokio::task::JoinHandle;
 
 // ── Topology config ───────────────────────────────────────────────────────────
@@ -399,6 +403,29 @@ pub fn add_reading(node: &mut serde_json::Value, reading: Result<Vqt, AdapterErr
     }
 }
 
+/// One reference per node. A parent may link to the same node more than once,
+/// through different reference types.
+pub fn without_repeats(mut references: Vec<ReferenceDescription>) -> Vec<ReferenceDescription> {
+    let mut seen = HashSet::new();
+    references.retain(|r| seen.insert(r.node_id.clone()));
+    references
+}
+
+/// Add a node to its level of the tree under its display name. OPC-UA lets
+/// siblings share one, so if the name is taken the key also gets the NodeId.
+pub fn insert_child(
+    children: &mut serde_json::Map<String, serde_json::Value>,
+    display_name: &str,
+    node_id: &str,
+    node: serde_json::Value,
+) {
+    let mut key = display_name.to_string();
+    while children.contains_key(&key) {
+        key = format!("{key} ({node_id})");
+    }
+    children.insert(key, node);
+}
+
 /// Recursive tree builder — returns nested serde_json::Value. Hard cap: 1000 nodes.
 /// With `units` (by tag ID), each Variable node also gets its current reading.
 pub async fn browse_tree(
@@ -434,7 +461,7 @@ pub async fn browse_tree(
     let mut children = serde_json::Map::new();
 
     for br in browse_results {
-        for rr in br.references.unwrap_or_default() {
+        for rr in without_repeats(br.references.unwrap_or_default()) {
             if *count >= 1000 {
                 break;
             }
@@ -468,7 +495,7 @@ pub async fn browse_tree(
                 entry["children"] = subtree;
             }
 
-            children.insert(display, entry);
+            insert_child(&mut children, &display, &node_id_str, entry);
         }
     }
 

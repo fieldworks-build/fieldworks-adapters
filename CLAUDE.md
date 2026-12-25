@@ -54,7 +54,7 @@ CI runs the unit job (what `scripts/verify.sh` runs) and the conformance job on 
 |---|---|
 | `fieldworks-adapter-core` | Complete — shared types, VQT envelope, `FieldworksAdapter` trait |
 | `mqtt-mcp` | Complete — MQTT v3.1.1/v5.0, 60 unit tests |
-| `opcua-mcp` | Complete — OPC-UA via async-opcua 0.18, 39 unit tests. `sim/` has a fixture asyncua server for local/CI testing |
+| `opcua-mcp` | Complete — OPC-UA via async-opcua 0.18, 42 unit tests. `sim/` has a fixture asyncua server for local/CI testing |
 | `modbus-mcp` | Complete — Modbus TCP via tokio-modbus 0.17, 47 unit tests. `sim/` has a fixture pymodbus simulator for local/CI testing |
 | `dnp3-mcp` | Stub — deferred, no viable OSS Rust DNP3 crate exists (see fieldworks-adapters#6) |
 | `ethernetip-mcp` | Stub |
