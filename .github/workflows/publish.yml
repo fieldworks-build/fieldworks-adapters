@@ -13,6 +13,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0 # publish-crate.sh compares with the last release's tag
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -22,16 +24,16 @@ jobs:
       # path dependency, so their own publish step below can't resolve it
       # until this one is actually live on the index.
       - name: Publish fieldworks-adapter-core
-        run: cargo publish -p fieldworks-adapter-core
+        run: scripts/publish-crate.sh fieldworks-adapter-core
 
       - name: Wait for crates.io index to pick up fieldworks-adapter-core
         run: sleep 30
 
       - name: Publish mqtt-mcp
-        run: cargo publish -p mqtt-mcp
+        run: scripts/publish-crate.sh mqtt-mcp
 
       - name: Publish opcua-mcp
-        run: cargo publish -p opcua-mcp
+        run: scripts/publish-crate.sh opcua-mcp
 
   verify:
     name: Verify published crates work
