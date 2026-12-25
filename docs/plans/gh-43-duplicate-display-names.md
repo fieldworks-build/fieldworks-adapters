@@ -1,6 +1,6 @@
 # Plan: Keep every node in `get_node_tree` when siblings share a display name
 
-Issue: #43 · Status: accepted · Accepted: 2026-12-25
+Issue: #43 · Status: done · Accepted: 2026-12-25
 
 ## Intent
 opcua-mcp's node tree is keyed by display name, so a sibling with the same name overwrites the
@@ -45,9 +45,9 @@ Against a scratch server, with opcua-mcp 1.1.1:
 
 ## Other repos and follow-ups
 - **fieldworks-core:** no change needed. `crawl_opcua()` returns more paths, and existing ones stay.
-- **This repo, separate issue:** a folder with more than 500 children loses the rest, in `browse` and
+- **This repo, #44:** a folder with more than 500 children loses the rest, in `browse` and
   `get_node_tree`, with `truncated: false`. It has a different cause (the server's continuation
-  point is ignored) and touches both tools. Drafted for review before filing.
+  point is ignored) and touches both tools.
 
 ## Order of work
 1. Failing unit tests, with today's behavior moved into the two new functions. Commit, then lock.
@@ -81,3 +81,11 @@ Against a scratch server, with opcua-mcp 1.1.1:
 - `crawl_opcua()` from fieldworks-core returns the tags under both objects.
 
 ## Changes during build
+None.
+
+Results, against the simulator, compared with the released 1.1.1:
+- Both `Mixer` objects were in the tree with their tags. 1.1.1 had only the first.
+- `node_count` equaled the nodes in the tree at depths 2, 3 and 4. 1.1.1's was too high at each.
+- Every other subtree was identical.
+- `crawl_opcua()` returned one more path, the lost tag, and still returned all the others.
+- `fieldworks test-adapter`: 16 of 16.

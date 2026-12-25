@@ -363,7 +363,7 @@ impl OpcUaMcpServer {
     // ── get_node_tree ─────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Return a nested view of the OPC-UA address space. Intentionally slow — use only for topology onboarding. Hard cap: 1000 nodes. Use browse for incremental exploration.",
+        description = "Return a nested view of the OPC-UA address space. Intentionally slow — use only for topology onboarding. Hard cap: 1000 nodes. Use browse for incremental exploration. Keys are display names; when siblings share one, all but the first also have their NodeId in the key, e.g. 'Pump (ns=2;s=P2)'.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn get_node_tree(

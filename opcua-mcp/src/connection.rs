@@ -10,7 +10,11 @@ use async_opcua::{
 use chrono::{SecondsFormat, Utc};
 use fieldworks_adapter_core::*;
 use serde::Deserialize;
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 use tokio::task::JoinHandle;
 
 // ── Topology config ───────────────────────────────────────────────────────────
@@ -399,17 +403,27 @@ pub fn add_reading(node: &mut serde_json::Value, reading: Result<Vqt, AdapterErr
     }
 }
 
-pub fn without_repeats(references: Vec<ReferenceDescription>) -> Vec<ReferenceDescription> {
+/// One reference per node. A parent may link to the same node more than once,
+/// through different reference types.
+pub fn without_repeats(mut references: Vec<ReferenceDescription>) -> Vec<ReferenceDescription> {
+    let mut seen = HashSet::new();
+    references.retain(|r| seen.insert(r.node_id.clone()));
     references
 }
 
+/// Add a node to its level of the tree under its display name. OPC-UA lets
+/// siblings share one, so if the name is taken the key also gets the NodeId.
 pub fn insert_child(
     children: &mut serde_json::Map<String, serde_json::Value>,
     display_name: &str,
-    _node_id: &str,
+    node_id: &str,
     node: serde_json::Value,
 ) {
-    children.insert(display_name.to_string(), node);
+    let mut key = display_name.to_string();
+    while children.contains_key(&key) {
+        key = format!("{key} ({node_id})");
+    }
+    children.insert(key, node);
 }
 
 /// Recursive tree builder — returns nested serde_json::Value. Hard cap: 1000 nodes.

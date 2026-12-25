@@ -2,8 +2,9 @@
 
 Not a general-purpose OPC-UA simulator — a fixed fixture for exercising
 opcua-mcp specifically. Pairs with topology.yaml in this directory: every
-tag_id declared there resolves to a real node below. The last two nodes aren't
-declared there: they show how a bad and an old reading come back.
+tag_id declared there resolves to a real node below. The last four nodes
+aren't declared there: they show how a bad and an old reading come back, and
+how siblings with the same display name do.
 
 Usage:
     pip install -r requirements.txt
@@ -18,6 +19,8 @@ printed on startup, expected to be 2 for a fresh server):
                                                    write_permissions entry)
     ns=2;s=Pump01.FailedSensor    Double          status BadSensorFailure
     ns=2;s=Pump01.LastUsable      Double  4.2     status UncertainLastUsableValue
+    ns=2;s=MixerA.Speed           Double  1.0     both parents are named "Mixer"
+    ns=2;s=MixerB.Level           Double  1.0
 
 FlowRate is historized (asyncua's historize_node_data_change) with a few
 seed data points written at startup, so read_tag_history has something real
@@ -71,6 +74,22 @@ async def build_server(host: str, port: int) -> tuple[Server, Node]:
                 SourceTimestamp=ua.DateTime(2026, 1, 1, tzinfo=timezone.utc),
             )
         )
+
+    # OPC-UA lets siblings share a display name, and lets a parent link to the
+    # same node twice.
+    mixers = await objects.add_folder(idx, "Mixers")
+    for node_id, tag in (("MixerA", "Speed"), ("MixerB", "Level")):
+        mixer = await mixers.add_object_with_id(
+            ua.NodeId(node_id, idx), ua.QualifiedName("Mixer", idx)
+        )
+        await mixer.add_variable_with_id(
+            ua.NodeId(f"{node_id}.{tag}", idx),
+            ua.QualifiedName(tag, idx),
+            ua.Variant.from_python(1.0),
+        )
+    await mixers.add_reference(
+        ua.NodeId("MixerA", idx), ua.NodeId(ua.ObjectIds.HasComponent)
+    )
 
     await server.historize_node_data_change(flow, period=timedelta(days=1), count=1000)
 
