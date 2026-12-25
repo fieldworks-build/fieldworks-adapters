@@ -3,8 +3,8 @@ use async_opcua::{
     types::{
         AttributeId, BrowseDescription, BrowseDirection, DataValue, DateTime, EndpointDescription,
         HistoryData, HistoryReadValueId, MessageSecurityMode, NodeClass, NodeId, QualifiedName,
-        ReadRawModifiedDetails, ReadValueId, StatusCode, TimestampsToReturn, UserTokenPolicy,
-        Variant, WriteValue as OpcWriteValue,
+        ReadRawModifiedDetails, ReadValueId, ReferenceDescription, StatusCode, TimestampsToReturn,
+        UserTokenPolicy, Variant, WriteValue as OpcWriteValue,
     },
 };
 use chrono::{SecondsFormat, Utc};
@@ -399,6 +399,19 @@ pub fn add_reading(node: &mut serde_json::Value, reading: Result<Vqt, AdapterErr
     }
 }
 
+pub fn without_repeats(references: Vec<ReferenceDescription>) -> Vec<ReferenceDescription> {
+    references
+}
+
+pub fn insert_child(
+    children: &mut serde_json::Map<String, serde_json::Value>,
+    display_name: &str,
+    _node_id: &str,
+    node: serde_json::Value,
+) {
+    children.insert(display_name.to_string(), node);
+}
+
 /// Recursive tree builder — returns nested serde_json::Value. Hard cap: 1000 nodes.
 /// With `units` (by tag ID), each Variable node also gets its current reading.
 pub async fn browse_tree(
@@ -434,7 +447,7 @@ pub async fn browse_tree(
     let mut children = serde_json::Map::new();
 
     for br in browse_results {
-        for rr in br.references.unwrap_or_default() {
+        for rr in without_repeats(br.references.unwrap_or_default()) {
             if *count >= 1000 {
                 break;
             }
@@ -468,7 +481,7 @@ pub async fn browse_tree(
                 entry["children"] = subtree;
             }
 
-            children.insert(display, entry);
+            insert_child(&mut children, &display, &node_id_str, entry);
         }
     }
 

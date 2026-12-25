@@ -312,6 +312,73 @@ fn a_tree_node_that_cannot_be_read_says_why() {
     }
 }
 
+// ── Siblings that share a display name (fieldworks-adapters#43) ───────────
+
+/// The keys and NodeIds of a level holding `(display name, NodeId)` siblings.
+fn level(siblings: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut children = serde_json::Map::new();
+    for (name, id) in siblings {
+        let node = serde_json::json!({ "node_id": id });
+        insert_child(&mut children, name, id, node);
+    }
+    let mut keys: Vec<_> = children
+        .into_iter()
+        .map(|(key, node)| (key, node["node_id"].as_str().unwrap().to_string()))
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+#[test]
+fn siblings_with_one_name_are_all_kept() {
+    assert_eq!(
+        level(&[
+            ("Pump", "ns=2;s=A"),
+            ("Pump", "ns=2;s=B"),
+            ("Pump", "ns=2;s=C"),
+            ("Valve", "ns=2;s=V"),
+        ]),
+        owned(&[
+            ("Pump", "ns=2;s=A"),
+            ("Pump (ns=2;s=B)", "ns=2;s=B"),
+            ("Pump (ns=2;s=C)", "ns=2;s=C"),
+            ("Valve", "ns=2;s=V"),
+        ])
+    );
+}
+
+#[test]
+fn a_real_name_that_equals_a_generated_key_is_kept() {
+    let siblings = [
+        ("Pump (ns=2;s=B)", "ns=2;s=X"),
+        ("Pump", "ns=2;s=A"),
+        ("Pump", "ns=2;s=B"),
+    ];
+    let ids: Vec<_> = level(&siblings).into_iter().map(|(_, id)| id).collect();
+    assert_eq!(ids.len(), 3, "{ids:?}");
+}
+
+#[test]
+fn a_second_link_to_a_node_is_dropped() {
+    let link = |id: &str| ReferenceDescription {
+        node_id: parse_node_id(id).unwrap().into(),
+        display_name: "Pump".into(),
+        ..Default::default()
+    };
+    let kept: Vec<_> = without_repeats(vec![link("ns=2;s=A"), link("ns=2;s=B"), link("ns=2;s=A")])
+        .iter()
+        .map(|r| r.node_id.node_id.to_string())
+        .collect();
+    assert_eq!(kept, ["ns=2;s=A", "ns=2;s=B"]);
+}
+
 // ── validate_write ────────────────────────────────────────────────────────
 
 #[test]
