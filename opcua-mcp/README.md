@@ -61,7 +61,7 @@ Two are protocol-specific:
 | `disconnect` | Cleanly close the connection |
 | `discover_tags` | Return tagged metadata from topology.yaml or scan cache |
 | `browse` | Browse child nodes from a starting NodeId, configurable depth (default 1, max 5) |
-| `get_node_tree` | Recursive nested address space dump from a root NodeId (default depth 3, hard cap 1000 nodes) |
+| `get_node_tree` | Recursive nested address space dump from a root NodeId (default depth 3, hard cap 1000 nodes). With `include_values`, each variable node also has the fields `read_tag` returns, or `error` if it can't be read |
 | `read_tag` | Read current value with VQT envelope. Carries `stale` when the server's status says whether the value is old |
 | `read_tag_history` | Fully implemented via OPC-UA HistoricalAccess; returns `HISTORY_UNAVAILABLE` if the server doesn't expose history for the node |
 | `write_tag` | Write a setpoint with operator attribution and audit log entry |

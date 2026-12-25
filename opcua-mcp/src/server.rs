@@ -2,10 +2,9 @@
 
 use crate::connection::{
     browse_flat, browse_tree, data_value_to_vqt, establish_session, extract_history_data,
-    is_node_id_unknown, load_topology, log_write_audit, make_history_read_details,
-    make_history_value_id, make_opc_write_value, make_read_value_id, map_write_status_code,
-    now_iso, parse_node_id, read_to_vqt, topology_tag_to_descriptor, validate_write,
-    OpcUaConnection,
+    load_topology, log_write_audit, make_history_read_details, make_history_value_id,
+    make_opc_write_value, map_write_status_code, now_iso, parse_node_id, read_current,
+    topology_tag_to_descriptor, validate_write, OpcUaConnection,
 };
 use async_opcua::{
     client::IdentityToken,
@@ -107,7 +106,9 @@ struct GetNodeTreeParams {
     root_node: Option<String>,
     #[schemars(description = "Maximum depth. Default 3, max 6.")]
     depth: Option<u32>,
-    #[schemars(description = "Read current value for Variable nodes. Default false.")]
+    #[schemars(
+        description = "Read the current value of each Variable node. The node then has the same fields read_tag returns (value, quality, timestamp, units, and stale when known), or error if it can't be read. Default false."
+    )]
     include_values: Option<bool>,
 }
 
@@ -369,10 +370,14 @@ impl OpcUaMcpServer {
         &self,
         Parameters(p): Parameters<GetNodeTreeParams>,
     ) -> Result<CallToolResult, McpError> {
-        let session = {
+        let include_values = p.include_values.unwrap_or(false);
+        let (session, units) = {
             let guard = self.inner.lock().await;
             match guard.as_ref() {
-                Some(c) => c.session.clone(),
+                Some(c) => {
+                    let units = include_values.then(|| c.topology.units_by_tag());
+                    (c.session.clone(), units)
+                }
                 None => return Ok(not_connected(None)),
             }
         };
@@ -385,10 +390,9 @@ impl OpcUaMcpServer {
             None => NodeId::root_folder_id(),
         };
         let depth = p.depth.unwrap_or(3).min(6);
-        let include_values = p.include_values.unwrap_or(false);
 
         let mut count = 0usize;
-        let tree = browse_tree(&session, root, depth, include_values, &mut count).await;
+        let tree = browse_tree(&session, root, depth, units.as_ref(), &mut count).await;
         let truncated = count >= 1000;
 
         Ok(CallToolResult::structured(json!({
@@ -430,42 +434,11 @@ impl OpcUaMcpServer {
             Err(e) => return Ok(fw_error(e)),
         };
 
-        let mut dvs = match session
-            .read(
-                &[make_read_value_id(node_id)],
-                TimestampsToReturn::Both,
-                0.0,
-            )
-            .await
-        {
-            Ok(v) => v,
-            Err(sc) => return Ok(opc_err(sc, Some(&p.tag_id), "read_tag")),
-        };
-
-        match dvs.pop() {
-            // BadNodeIdUnknown means the NodeId doesn't refer to anything in
-            // the server's address space — that's TAG_NOT_FOUND, not a VQT
-            // with quality=bad. Every other Bad status (device failure,
-            // sensor fault, comm loss downstream of the OPC-UA server, etc.)
-            // is a real reading the server is telling us not to trust, which
-            // is exactly what VQT's Bad quality exists to represent — those
-            // still return a VQT, not an error.
-            Some(dv) if is_node_id_unknown(dv.status) => Ok(fw_error(AdapterError {
-                code: ErrorCode::TagNotFound,
-                message: format!(
-                    "NodeId '{}' does not exist on the server (BadNodeIdUnknown)",
-                    p.tag_id
-                ),
-                tag_id: Some(p.tag_id),
-            })),
-            Some(dv) => Ok(CallToolResult::structured(
-                serde_json::to_value(read_to_vqt(&p.tag_id, &dv, &units)).unwrap(),
+        match read_current(&session, &p.tag_id, node_id, &units).await {
+            Ok(vqt) => Ok(CallToolResult::structured(
+                serde_json::to_value(vqt).unwrap(),
             )),
-            None => Ok(fw_error(AdapterError {
-                code: ErrorCode::TagNotFound,
-                message: format!("no result returned for {}", p.tag_id),
-                tag_id: Some(p.tag_id),
-            })),
+            Err(e) => Ok(fw_error(e)),
         }
     }
 
