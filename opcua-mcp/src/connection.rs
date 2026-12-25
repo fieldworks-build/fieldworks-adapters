@@ -1,10 +1,11 @@
 use async_opcua::{
     client::{ClientBuilder, HistoryReadAction, IdentityToken, Session},
     types::{
-        AttributeId, BrowseDescription, BrowseDirection, DataValue, DateTime, EndpointDescription,
-        HistoryData, HistoryReadValueId, MessageSecurityMode, NodeClass, NodeId, QualifiedName,
-        ReadRawModifiedDetails, ReadValueId, ReferenceDescription, StatusCode, TimestampsToReturn,
-        UserTokenPolicy, Variant, WriteValue as OpcWriteValue,
+        AttributeId, BrowseDescription, BrowseDirection, BrowseResult, ByteString, DataValue,
+        DateTime, EndpointDescription, HistoryData, HistoryReadValueId, MessageSecurityMode,
+        NodeClass, NodeId, QualifiedName, ReadRawModifiedDetails, ReadValueId,
+        ReferenceDescription, StatusCode, TimestampsToReturn, UserTokenPolicy, Variant,
+        WriteValue as OpcWriteValue,
     },
 };
 use chrono::{SecondsFormat, Utc};
@@ -12,6 +13,7 @@ use fieldworks_adapter_core::*;
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     sync::Arc,
     time::Instant,
 };
@@ -283,6 +285,36 @@ pub struct BrowseEntry {
     pub browse_name: String,
     pub display_name: String,
     pub node_class: String,
+}
+
+/// One node's references.
+#[derive(Debug, Default)]
+pub struct Children {
+    pub references: Vec<ReferenceDescription>,
+    /// The limit left some out.
+    pub cut: bool,
+    /// Why some or all couldn't be read.
+    pub error: Option<AdapterError>,
+}
+
+pub fn browse_status_error(_node_id: &str, _status: StatusCode) -> Option<AdapterError> {
+    None
+}
+
+pub async fn collect_pages<F, Fut>(
+    _node_id: &str,
+    first: BrowseResult,
+    _limit: usize,
+    _next: F,
+) -> Result<Children, AdapterError>
+where
+    F: FnMut(ByteString, bool) -> Fut,
+    Fut: Future<Output = Result<Vec<BrowseResult>, StatusCode>>,
+{
+    Ok(Children {
+        references: first.references.unwrap_or_default(),
+        ..Default::default()
+    })
 }
 
 /// Iterative breadth-first browse. Hard cap: 1000 nodes total.
