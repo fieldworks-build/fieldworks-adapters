@@ -211,3 +211,168 @@ fn load_topology_returns_default_when_no_file() {
     // If a topology.yaml happens to exist, we just check it parsed.
     let _ = config.tags.len();
 }
+
+// ── Retained messages (fieldworks-adapters#27) ────────────────────────────
+
+const LONG: Duration = Duration::from_secs(5);
+const SHORT: Duration = Duration::from_millis(60);
+
+fn msg(topic: &str, payload: &str, retain: bool) -> ReceivedMessage {
+    ReceivedMessage {
+        topic: topic.into(),
+        payload: payload.into(),
+        timestamp: ts().into(),
+        retain,
+    }
+}
+
+#[test]
+fn a_retained_value_is_uncertain_and_a_live_one_good() {
+    assert_eq!(msg("t", "42.5", false).to_vqt().quality, Quality::Good);
+    let vqt = msg("t", "42.5", true).to_vqt();
+    assert_eq!(vqt.quality, Quality::Uncertain);
+    assert!(matches!(vqt.value, TagValue::Float(f) if f == 42.5));
+}
+
+#[test]
+fn a_retained_payload_keeps_its_timestamp_and_never_gains_quality() {
+    for (reported, expected) in [
+        ("good", Quality::Uncertain),
+        ("uncertain", Quality::Uncertain),
+        ("bad", Quality::Bad),
+    ] {
+        let payload = format!(
+            r#"{{"value": 7, "quality": "{reported}", "timestamp": "2020-01-01T00:00:00.000Z"}}"#
+        );
+        let vqt = msg("t", &payload, true).to_vqt();
+        assert_eq!(vqt.quality, expected, "{reported}");
+        assert_eq!(vqt.timestamp, "2020-01-01T00:00:00.000Z");
+    }
+}
+
+#[tokio::test]
+async fn a_read_prefers_the_live_message_to_the_retained_one() {
+    let (tx, mut rx) = broadcast::channel(16);
+    tx.send(msg("t", "1", true)).unwrap();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tx.send(msg("other", "9", false)).unwrap();
+        tx.send(msg("t", "2", false)).unwrap();
+        tokio::time::sleep(LONG).await;
+    });
+    let started = Instant::now();
+    let got = await_reading(&mut rx, "t", LONG, LONG).await.unwrap();
+    assert_eq!((got.payload.as_str(), got.retain), ("2", false));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn a_read_settles_for_the_retained_message_after_live_wait() {
+    let (tx, mut rx) = broadcast::channel(16);
+    tx.send(msg("t", "1", true)).unwrap();
+    let started = Instant::now();
+    let got = await_reading(&mut rx, "t", LONG, SHORT).await.unwrap();
+    assert_eq!((got.payload.as_str(), got.retain), ("1", true));
+    let waited = started.elapsed();
+    assert!(
+        waited >= SHORT && waited < Duration::from_secs(2),
+        "{waited:?}"
+    );
+}
+
+#[tokio::test]
+async fn repeated_retained_copies_do_not_extend_the_wait() {
+    let (tx, mut rx) = broadcast::channel(64);
+    tokio::spawn(async move {
+        loop {
+            let _ = tx.send(msg("t", "1", true));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let started = Instant::now();
+    assert!(await_reading(&mut rx, "t", LONG, SHORT).await.is_some());
+    let waited = started.elapsed();
+    assert!(
+        waited >= SHORT && waited < Duration::from_secs(2),
+        "{waited:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_live_message_is_returned_at_once_and_silence_times_out() {
+    let (tx, mut rx) = broadcast::channel(16);
+    tx.send(msg("t", "3", false)).unwrap();
+    let started = Instant::now();
+    assert!(await_reading(&mut rx, "t", LONG, LONG).await.is_some());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(await_reading(&mut rx, "t", SHORT, LONG).await.is_none());
+}
+
+#[tokio::test]
+async fn a_scan_keeps_a_live_value_when_the_retained_copy_is_sent_again() {
+    let (tx, mut rx) = broadcast::channel(16);
+    for m in [
+        msg("live", "1", true),
+        msg("live", "2", false),
+        msg("live", "3", false),
+        msg("live", "3", true), // another call subscribed
+        msg("dead", "9", true),
+    ] {
+        tx.send(m).unwrap();
+    }
+    let seen = collect_latest(&mut rx, SHORT).await;
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        (seen["live"].payload.as_str(), seen["live"].retain),
+        ("3", false)
+    );
+    assert!(seen["dead"].retain);
+}
+
+/// A client whose requests end up in a channel instead of at a broker.
+fn recorded_client() -> (AsyncClient, impl Fn() -> Vec<&'static str>) {
+    let (tx, rx) = flume::bounded(16);
+    let sent = move || {
+        rx.drain()
+            .map(|r| match r {
+                rumqttc::Request::Subscribe(_) => "subscribe",
+                rumqttc::Request::Unsubscribe(_) => "unsubscribe",
+                _ => "other",
+            })
+            .collect()
+    };
+    (AsyncClient::from_senders(tx), sent)
+}
+
+#[tokio::test]
+async fn only_the_last_user_of_a_filter_unsubscribes_it() {
+    let (client, sent) = recorded_client();
+    let subs = Subscriptions::default();
+    let first = subs.open(&client, "#").await.unwrap();
+    let second = subs.open(&client, "#").await.unwrap();
+    let other = subs.open(&client, "a/b").await.unwrap();
+    // Each call subscribes: that makes the broker send its retained messages.
+    assert_eq!(sent(), ["subscribe"; 3]);
+
+    drop(first);
+    assert!(sent().is_empty());
+    drop(second);
+    assert_eq!(sent(), ["unsubscribe"]);
+    drop(other);
+    assert_eq!(sent(), ["unsubscribe"]);
+
+    drop(subs.open(&client, "#").await.unwrap());
+    assert_eq!(sent(), ["subscribe", "unsubscribe"]);
+}
+
+#[tokio::test]
+async fn a_cancelled_call_releases_its_filter() {
+    let (client, sent) = recorded_client();
+    let subs = Subscriptions::default();
+    let call = async {
+        let _subscription = subs.open(&client, "#").await.unwrap();
+        std::future::pending::<()>().await;
+    };
+    assert!(tokio::time::timeout(SHORT, call).await.is_err());
+    assert_eq!(sent(), ["subscribe", "unsubscribe"]);
+}
