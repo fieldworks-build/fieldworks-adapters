@@ -3,8 +3,9 @@ use fieldworks_adapter_core::*;
 use rumqttc::{AsyncClient, ClientError, Event, EventLoop, Packet, QoS};
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, RwLock},
+    collections::{hash_map::RandomState, HashMap},
+    hash::{BuildHasher, Hasher},
+    sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, watch};
@@ -274,12 +275,95 @@ pub struct MqttConnection {
     pub topology: TopologyConfig,
 }
 
+// ── Client ID ─────────────────────────────────────────────────────────────────
+
+/// The client ID every instance used by default before fieldworks-adapters#29.
+/// Still the default with `clean_session: false`: the broker files a saved
+/// session under its client ID, so a new one each start would never find it.
+pub const FIXED_CLIENT_ID: &str = "fieldworks-mqtt-mcp";
+
+/// A new client ID. A broker drops a client when another connects with the same
+/// ID, so two instances must not share one. 18 letters and digits: MQTT 3.1.1
+/// only obliges brokers to accept up to 23 of them.
+pub fn new_client_id() -> String {
+    // The standard library seeds each RandomState from the operating system.
+    let random = RandomState::new().build_hasher().finish();
+    format!("fieldworks{:08x}", random as u32)
+}
+
+/// This process's client ID, for a caller that doesn't set one.
+pub fn default_client_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(new_client_id)
+}
+
+// ── Reconnecting ──────────────────────────────────────────────────────────────
+
+/// Waits before each reconnect in a row; the last one repeats.
+const RECONNECT_WAITS: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+/// A connection that lasted this long was a working one.
+const STABLE: Duration = Duration::from_secs(10);
+/// This many short connections in a row look like a client ID clash.
+const CLASH_DROPS: u32 = 3;
+
+/// How long to wait before reconnecting, and whether the drops look like two
+/// clients taking one ID from each other.
+///
+/// Only a connection that lasts resets the wait. In a clash every connect
+/// succeeds, so resetting on success would keep the loop tight.
+#[derive(Default)]
+pub struct Reconnect {
+    connected_at: Option<Instant>,
+    drops: usize,
+    short_connections: u32,
+}
+
+/// What to do about one dropped or failed connection.
+#[derive(Debug, PartialEq)]
+pub struct Dropped {
+    pub wait: Duration,
+    /// Another client may be using this ID.
+    pub clash: bool,
+    /// `clash` has just become true.
+    pub warn: bool,
+}
+
+impl Reconnect {
+    pub fn connected(&mut self, now: Instant) {
+        self.connected_at = Some(now);
+    }
+
+    /// A connection dropped, or an attempt to connect failed.
+    pub fn dropped(&mut self, now: Instant) -> Dropped {
+        match self.connected_at.take() {
+            Some(at) if now.duration_since(at) >= STABLE => *self = Self::default(),
+            Some(_) => self.short_connections += 1,
+            None => self.short_connections = 0,
+        }
+        let wait = RECONNECT_WAITS[self.drops.min(RECONNECT_WAITS.len() - 1)];
+        self.drops += 1;
+        Dropped {
+            wait,
+            clash: self.short_connections >= CLASH_DROPS,
+            warn: self.short_connections == CLASH_DROPS,
+        }
+    }
+}
+
 // ── Event loop task ───────────────────────────────────────────────────────────
 
 /// Runs in a background tokio task. Drives the rumqttc event loop and:
 /// - Signals ConnAck via the watch channel so connect() can wait for confirmation.
 /// - Updates the topic cache on every incoming PUBLISH.
 /// - Broadcasts each incoming PUBLISH to all active read_tag / scan receivers.
+/// - Reconnects after a drop, waiting longer each time (see `Reconnect`).
 pub async fn run_event_loop(
     mut event_loop: EventLoop,
     cache: Arc<RwLock<HashMap<String, Vqt>>>,
@@ -287,9 +371,12 @@ pub async fn run_event_loop(
     status_tx: watch::Sender<ConnStatus>,
     last_error: Arc<Mutex<Option<String>>>,
 ) {
+    let client_id = event_loop.mqtt_options.client_id();
+    let mut reconnect = Reconnect::default();
     loop {
         match event_loop.poll().await {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                reconnect.connected(Instant::now());
                 let _ = status_tx.send(ConnStatus::Connected);
                 tracing::info!("mqtt: connected");
             }
@@ -315,11 +402,22 @@ pub async fn run_event_loop(
                 tracing::info!("mqtt: disconnected by broker");
             }
             Err(e) => {
-                let msg = e.to_string();
-                tracing::warn!("mqtt event loop error: {msg}");
+                let mut msg = e.to_string();
+                let dropped = reconnect.dropped(Instant::now());
+                if dropped.clash {
+                    msg = format!(
+                        "{msg}; the connection keeps dropping, another client may be using \
+                         client ID '{client_id}'"
+                    );
+                }
+                // Once per clash: it can go on for as long as both clients run.
+                if dropped.warn || !dropped.clash {
+                    tracing::warn!("mqtt event loop error: {msg}");
+                }
                 let _ = status_tx.send(ConnStatus::Error(msg.clone()));
                 *last_error.lock().unwrap() = Some(msg);
-                // rumqttc auto-reconnects; keep polling
+                // The next poll reconnects.
+                tokio::time::sleep(dropped.wait).await;
             }
             _ => {}
         }

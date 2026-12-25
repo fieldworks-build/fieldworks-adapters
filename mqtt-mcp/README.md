@@ -34,6 +34,15 @@ The server speaks MCP over stdio — wire it up in your MCP client config.
 | `write_tag` | Publish a setpoint with operator attribution and audit log entry |
 | `get_server_info` | Server metadata, connection state, capability list |
 
+## Client ID
+
+A broker drops a client when another connects with the same client ID. So each time mqtt-mcp starts, it picks its own: `fieldworks` plus 8 random characters. Set `options.client_id` in `connect` when:
+
+- the broker only admits known client IDs. Up to 1.0.7 the default was always `fieldworks-mqtt-mcp`; pass that to keep it.
+- you set `clean_session: false`. The broker files the saved session under the client ID, so it has to be the same each time. The default is then `fieldworks-mqtt-mcp`, which clashes if two instances use it on one broker.
+
+After a dropped connection the first retry is immediate, then the waits grow to 5 seconds. If connections keep dropping soon after they start, the log and `get_server_info`'s `last_error` say that another client may be using the ID.
+
 ## Retained values and quality
 
 A broker keeps the last retained message on a topic and sends it to every new subscriber, however old it is. MQTT 3.1.1 doesn't say when it was published. So a value the adapter has only from a retained message is reported as `uncertain`, not `good`:
