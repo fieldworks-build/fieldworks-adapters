@@ -8,7 +8,7 @@ how siblings with the same display name do.
 
 Usage:
     pip install -r requirements.txt
-    python simulator.py [--host 127.0.0.1] [--port 4860]
+    python simulator.py [--host 127.0.0.1] [--port 4860] [--large-folder N]
 
 Fixture nodes (namespace index is whatever register_namespace assigns —
 printed on startup, expected to be 2 for a fresh server):
@@ -35,7 +35,9 @@ from asyncua import Server, ua
 from asyncua.common.node import Node
 
 
-async def build_server(host: str, port: int) -> tuple[Server, Node]:
+async def build_server(
+    host: str, port: int, large_folder: int = 0
+) -> tuple[Server, Node]:
     server = Server()
     await server.init()
     # No path suffix: opcua-mcp's connect() builds a bare opc.tcp://host:port
@@ -91,6 +93,15 @@ async def build_server(host: str, port: int) -> tuple[Server, Node]:
         ua.NodeId("MixerA", idx), ua.NodeId(ua.ObjectIds.HasComponent)
     )
 
+    if large_folder:
+        large = await objects.add_folder(idx, "Large")
+        for i in range(large_folder):
+            await large.add_variable_with_id(
+                ua.NodeId(f"Large.{i}", idx),
+                ua.QualifiedName(f"Tag{i}", idx),
+                ua.Variant.from_python(float(i)),
+            )
+
     await server.historize_node_data_change(flow, period=timedelta(days=1), count=1000)
 
     return server, flow
@@ -100,9 +111,16 @@ async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=4860)
+    parser.add_argument(
+        "--large-folder",
+        type=int,
+        default=0,
+        metavar="N",
+        help="add a folder with N tags, to see how large ones are browsed",
+    )
     args = parser.parse_args()
 
-    server, flow = await build_server(args.host, args.port)
+    server, flow = await build_server(args.host, args.port, args.large_folder)
 
     async with server:
         # Seed a few historical data points so read_tag_history has real

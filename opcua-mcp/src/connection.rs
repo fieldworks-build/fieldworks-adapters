@@ -1,10 +1,11 @@
 use async_opcua::{
     client::{ClientBuilder, HistoryReadAction, IdentityToken, Session},
     types::{
-        AttributeId, BrowseDescription, BrowseDirection, DataValue, DateTime, EndpointDescription,
-        HistoryData, HistoryReadValueId, MessageSecurityMode, NodeClass, NodeId, QualifiedName,
-        ReadRawModifiedDetails, ReadValueId, ReferenceDescription, StatusCode, TimestampsToReturn,
-        UserTokenPolicy, Variant, WriteValue as OpcWriteValue,
+        AttributeId, BrowseDescription, BrowseDirection, BrowseResult, ByteString, DataValue,
+        DateTime, EndpointDescription, HistoryData, HistoryReadValueId, MessageSecurityMode,
+        NodeClass, NodeId, QualifiedName, ReadRawModifiedDetails, ReadValueId,
+        ReferenceDescription, StatusCode, TimestampsToReturn, UserTokenPolicy, Variant,
+        WriteValue as OpcWriteValue,
     },
 };
 use chrono::{SecondsFormat, Utc};
@@ -12,6 +13,7 @@ use fieldworks_adapter_core::*;
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     sync::Arc,
     time::Instant,
 };
@@ -278,67 +280,177 @@ pub fn make_read_value_id(node_id: NodeId) -> ReadValueId {
 
 // ── Browse helpers ────────────────────────────────────────────────────────────
 
+/// The most nodes one browse or tree returns.
+const MAX_NODES: usize = 1000;
+
+/// The most children to ask for in one request. The server may send fewer.
+const PAGE_SIZE: u32 = 500;
+
 pub struct BrowseEntry {
     pub node_id: String,
     pub browse_name: String,
     pub display_name: String,
     pub node_class: String,
+    /// Why some or all of its children couldn't be read.
+    pub children_error: Option<AdapterError>,
 }
 
-/// Iterative breadth-first browse. Hard cap: 1000 nodes total.
+/// One node's references.
+#[derive(Debug)]
+pub struct Children {
+    pub references: Vec<ReferenceDescription>,
+    /// The limit left some out.
+    pub cut: bool,
+    /// Why some or all couldn't be read.
+    pub error: Option<AdapterError>,
+}
+
+fn browse_failed(node_id: &str, reason: impl std::fmt::Display) -> AdapterError {
+    AdapterError {
+        code: ErrorCode::ConnectionError,
+        message: format!("browse failed: {reason}"),
+        tag_id: Some(node_id.to_string()),
+    }
+}
+
+/// Why the server refused to browse a node, if it did.
+pub fn browse_status_error(node_id: &str, status: StatusCode) -> Option<AdapterError> {
+    if is_node_id_unknown(Some(status)) {
+        Some(AdapterError {
+            code: ErrorCode::TagNotFound,
+            message: format!("NodeId '{node_id}' does not exist on the server (BadNodeIdUnknown)"),
+            tag_id: Some(node_id.to_string()),
+        })
+    } else if status.is_bad() {
+        Some(browse_failed(node_id, status))
+    } else {
+        None
+    }
+}
+
+/// A node's children, up to `limit`. An `Err` means a request failed, so the
+/// connection can't be relied on; a node the server won't browse is
+/// `Children::error`.
+async fn browse_children(
+    session: &Session,
+    node: NodeId,
+    limit: usize,
+) -> Result<Children, AdapterError> {
+    let node_id = node.to_string();
+    let first = session
+        .browse(
+            &[BrowseDescription {
+                node_id: node,
+                browse_direction: BrowseDirection::Forward,
+                reference_type_id: NodeId::new(0, 33u32), // HierarchicalReferences
+                include_subtypes: true,
+                node_class_mask: 0,
+                result_mask: 0x3f,
+            }],
+            PAGE_SIZE,
+            None,
+        )
+        .await
+        .map_err(|sc| browse_failed(&node_id, sc))?
+        .pop()
+        .ok_or_else(|| browse_failed(&node_id, "the server returned no result"))?;
+
+    collect_pages(&node_id, first, limit, |point, release| async move {
+        session.browse_next(release, &[point]).await
+    })
+    .await
+}
+
+/// Follows continuation points from the `first` page until there are none or
+/// `limit` is reached. `next` sends one, to get its page or to release it: a
+/// server allows only a few open ones per session.
+pub async fn collect_pages<F, Fut>(
+    node_id: &str,
+    first: BrowseResult,
+    limit: usize,
+    mut next: F,
+) -> Result<Children, AdapterError>
+where
+    F: FnMut(ByteString, bool) -> Fut,
+    Fut: Future<Output = Result<Vec<BrowseResult>, StatusCode>>,
+{
+    let mut references = Vec::new();
+    let mut page = first;
+    let (more, error) = loop {
+        if let Some(e) = browse_status_error(node_id, page.status_code) {
+            break (false, Some(e));
+        }
+        let new = page.references.unwrap_or_default();
+        let point = page.continuation_point;
+        let stuck = new.is_empty();
+        references.extend(new);
+
+        if point.is_null_or_empty() {
+            break (false, None);
+        }
+        if stuck || references.len() >= limit {
+            // Best effort: the nodes already read are good either way.
+            let _ = next(point, true).await;
+            let error = stuck.then(|| browse_failed(node_id, "the server sent an empty page"));
+            break (true, error);
+        }
+        page = next(point, false)
+            .await
+            .map_err(|sc| browse_failed(node_id, sc))?
+            .pop()
+            .ok_or_else(|| browse_failed(node_id, "the server returned no result"))?;
+    };
+
+    let cut = error.is_none() && (more || references.len() > limit);
+    references.truncate(limit);
+    Ok(Children {
+        references,
+        cut,
+        error,
+    })
+}
+
+/// Iterative breadth-first browse, up to MAX_NODES. Also returns whether it
+/// may have left nodes out.
 pub async fn browse_flat(
     session: &Session,
     start: NodeId,
     max_depth: u32,
-) -> Result<Vec<BrowseEntry>, AdapterError> {
+) -> Result<(Vec<BrowseEntry>, bool), AdapterError> {
     let mut results: Vec<BrowseEntry> = Vec::new();
-    let mut queue: Vec<(NodeId, u32)> = vec![(start, 0)];
+    let mut truncated = false;
+    // Each node to browse, its depth, and its place in `results`.
+    let mut queue: Vec<(NodeId, u32, Option<usize>)> = vec![(start, 0, None)];
     let mut idx = 0;
 
-    while idx < queue.len() {
-        if results.len() >= 1000 {
-            break;
-        }
-        let (node, depth) = queue[idx].clone();
+    while idx < queue.len() && results.len() < MAX_NODES {
+        let (node, depth, entry) = queue[idx].clone();
         idx += 1;
 
-        let browse_results = session
-            .browse(
-                &[BrowseDescription {
-                    node_id: node,
-                    browse_direction: BrowseDirection::Forward,
-                    reference_type_id: NodeId::new(0, 33u32), // HierarchicalReferences
-                    include_subtypes: true,
-                    node_class_mask: 0,
-                    result_mask: 0x3f,
-                }],
-                500,
-                None,
-            )
-            .await
-            .map_err(|sc| AdapterError {
-                code: ErrorCode::ConnectionError,
-                message: format!("browse failed: {sc}"),
-                tag_id: None,
-            })?;
-
-        for br in browse_results {
-            for rr in br.references.unwrap_or_default() {
-                let node_id_str = rr.node_id.node_id.to_string();
-                results.push(BrowseEntry {
-                    node_id: node_id_str.clone(),
-                    browse_name: rr.browse_name.name.to_string(),
-                    display_name: rr.display_name.text.to_string(),
-                    node_class: format!("{:?}", rr.node_class),
-                });
-                if depth + 1 < max_depth && results.len() < 1000 {
-                    queue.push((rr.node_id.node_id, depth + 1));
-                }
+        let children = browse_children(session, node, MAX_NODES - results.len()).await?;
+        truncated |= children.cut;
+        if let Some(e) = children.error {
+            match entry {
+                Some(i) => results[i].children_error = Some(e),
+                None => return Err(e),
             }
+        }
+        for rr in children.references {
+            if depth + 1 < max_depth {
+                queue.push((rr.node_id.node_id.clone(), depth + 1, Some(results.len())));
+            }
+            results.push(BrowseEntry {
+                node_id: rr.node_id.node_id.to_string(),
+                browse_name: rr.browse_name.name.to_string(),
+                display_name: rr.display_name.text.to_string(),
+                node_class: format!("{:?}", rr.node_class),
+                children_error: None,
+            });
         }
     }
 
-    Ok(results)
+    truncated |= results.len() >= MAX_NODES;
+    Ok((results, truncated))
 }
 
 /// The current value of one node, as a VQT.
@@ -426,80 +538,99 @@ pub fn insert_child(
     children.insert(key, node);
 }
 
-/// Recursive tree builder — returns nested serde_json::Value. Hard cap: 1000 nodes.
-/// With `units` (by tag ID), each Variable node also gets its current reading.
+/// A nested view of the address space, up to MAX_NODES.
+pub struct NodeTree {
+    pub tree: serde_json::Value,
+    pub node_count: usize,
+    /// Nodes may have been left out.
+    pub truncated: bool,
+}
+
+/// Browse everything under `root`. With `units` (by tag ID), each Variable
+/// node also gets its current reading.
 pub async fn browse_tree(
     session: &Session,
     root: NodeId,
     max_depth: u32,
     units: Option<&HashMap<String, String>>,
-    count: &mut usize,
-) -> serde_json::Value {
-    if *count >= 1000 || max_depth == 0 {
-        return serde_json::Value::Object(serde_json::Map::new());
-    }
-
-    let browse_results = match session
-        .browse(
-            &[BrowseDescription {
-                node_id: root,
-                browse_direction: BrowseDirection::Forward,
-                reference_type_id: NodeId::new(0, 33u32),
-                include_subtypes: true,
-                node_class_mask: 0,
-                result_mask: 0x3f,
-            }],
-            500,
-            None,
-        )
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => return serde_json::Value::Object(serde_json::Map::new()),
+) -> Result<NodeTree, AdapterError> {
+    let mut found = NodeTree {
+        tree: serde_json::Value::Null,
+        node_count: 0,
+        truncated: false,
     };
+    let (children, error) = browse_level(session, root, max_depth, units, &mut found).await?;
+    if let Some(e) = error {
+        return Err(e);
+    }
+    found.tree = serde_json::Value::Object(children);
+    found.truncated |= found.node_count >= MAX_NODES;
+    Ok(found)
+}
 
-    let mut children = serde_json::Map::new();
+type Level = (
+    serde_json::Map<String, serde_json::Value>,
+    Option<AdapterError>,
+);
 
-    for br in browse_results {
-        for rr in without_repeats(br.references.unwrap_or_default()) {
-            if *count >= 1000 {
-                break;
-            }
-            *count += 1;
-
-            let node_id_str = rr.node_id.node_id.to_string();
-            let display = rr.display_name.text.to_string();
-            let is_variable = rr.node_class == NodeClass::Variable;
-
-            let mut entry = serde_json::json!({
-                "node_id": node_id_str,
-                "node_class": format!("{:?}", rr.node_class),
-            });
-
-            if let (Some(units), true) = (units, is_variable) {
-                let units = units.get(&node_id_str).map_or("", String::as_str);
-                let reading =
-                    read_current(session, &node_id_str, rr.node_id.node_id.clone(), units).await;
-                add_reading(&mut entry, reading);
-            }
-
-            let subtree = Box::pin(browse_tree(
-                session,
-                rr.node_id.node_id.clone(),
-                max_depth - 1,
-                units,
-                count,
-            ))
-            .await;
-            if !subtree.as_object().map(|m| m.is_empty()).unwrap_or(false) {
-                entry["children"] = subtree;
-            }
-
-            insert_child(&mut children, &display, &node_id_str, entry);
-        }
+/// One node's children, each with its own under `children`, and why some or
+/// all couldn't be read. Adds to the totals in `found`.
+async fn browse_level(
+    session: &Session,
+    node: NodeId,
+    max_depth: u32,
+    units: Option<&HashMap<String, String>>,
+    found: &mut NodeTree,
+) -> Result<Level, AdapterError> {
+    let mut level = serde_json::Map::new();
+    if found.node_count >= MAX_NODES || max_depth == 0 {
+        return Ok((level, None));
     }
 
-    serde_json::Value::Object(children)
+    let children = browse_children(session, node, MAX_NODES - found.node_count).await?;
+    found.truncated |= children.cut;
+
+    for rr in without_repeats(children.references) {
+        if found.node_count >= MAX_NODES {
+            break;
+        }
+        found.node_count += 1;
+
+        let node_id_str = rr.node_id.node_id.to_string();
+        let display = rr.display_name.text.to_string();
+        let is_variable = rr.node_class == NodeClass::Variable;
+
+        let mut entry = serde_json::json!({
+            "node_id": node_id_str,
+            "node_class": format!("{:?}", rr.node_class),
+        });
+
+        if let (Some(units), true) = (units, is_variable) {
+            let units = units.get(&node_id_str).map_or("", String::as_str);
+            let reading =
+                read_current(session, &node_id_str, rr.node_id.node_id.clone(), units).await;
+            add_reading(&mut entry, reading);
+        }
+
+        let (below, error) = Box::pin(browse_level(
+            session,
+            rr.node_id.node_id.clone(),
+            max_depth - 1,
+            units,
+            found,
+        ))
+        .await?;
+        if !below.is_empty() {
+            entry["children"] = serde_json::Value::Object(below);
+        }
+        if let Some(e) = error {
+            entry["children_error"] = serde_json::to_value(e).unwrap();
+        }
+
+        insert_child(&mut level, &display, &node_id_str, entry);
+    }
+
+    Ok((level, children.error))
 }
 
 // ── Tag descriptor helpers ────────────────────────────────────────────────────

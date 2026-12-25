@@ -379,6 +379,147 @@ fn a_second_link_to_a_node_is_dropped() {
     assert_eq!(kept, ["ns=2;s=A", "ns=2;s=B"]);
 }
 
+// ── Browsing in pages (fieldworks-adapters#44) ────────────────────────────
+
+/// A page of nodes `L<from>` up to `L<to>`, with a continuation point if `more`.
+fn page(from: usize, to: usize, more: bool) -> BrowseResult {
+    BrowseResult {
+        status_code: StatusCode::Good,
+        continuation_point: if more {
+            ByteString::from(vec![to as u8])
+        } else {
+            ByteString::null()
+        },
+        references: Some(
+            (from..to)
+                .map(|i| ReferenceDescription {
+                    node_id: parse_node_id(&format!("ns=2;s=L{i}")).unwrap().into(),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn bad_page(status_code: StatusCode) -> BrowseResult {
+    BrowseResult {
+        status_code,
+        continuation_point: ByteString::null(),
+        references: None,
+    }
+}
+
+/// Collects `first` and then `rest`. Also returns the calls made for more
+/// pages: the continuation point sent, and whether it was to release it.
+async fn collect(
+    first: BrowseResult,
+    rest: Vec<Result<BrowseResult, StatusCode>>,
+    limit: usize,
+) -> (Result<Children, AdapterError>, Vec<(ByteString, bool)>) {
+    let mut rest = rest.into_iter();
+    let mut calls = Vec::new();
+    let children = collect_pages("ns=2;s=Lots", first, limit, |point, release| {
+        calls.push((point, release));
+        let answer = if release {
+            Ok(vec![])
+        } else {
+            rest.next()
+                .expect("asked for a page too many")
+                .map(|p| vec![p])
+        };
+        async move { answer }
+    })
+    .await;
+    (children, calls)
+}
+
+fn names(children: &Children) -> Vec<String> {
+    children
+        .references
+        .iter()
+        .map(|r| r.node_id.node_id.to_string())
+        .collect()
+}
+
+fn expected(count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("ns=2;s=L{i}")).collect()
+}
+
+fn point(n: u8) -> ByteString {
+    ByteString::from(vec![n])
+}
+
+#[tokio::test]
+async fn pages_are_joined_in_order() {
+    let rest = vec![Ok(page(3, 6, true)), Ok(page(6, 7, false))];
+    let (children, calls) = collect(page(0, 3, true), rest, 100).await;
+    let children = children.unwrap();
+    assert_eq!(names(&children), expected(7));
+    assert!(!children.cut);
+    assert!(children.error.is_none());
+    assert_eq!(calls, [(point(3), false), (point(6), false)]);
+}
+
+#[tokio::test]
+async fn the_limit_cuts_exactly_and_releases_the_continuation_point() {
+    let rest = vec![Ok(page(3, 6, true))];
+    let (children, calls) = collect(page(0, 3, true), rest, 5).await;
+    let children = children.unwrap();
+    assert_eq!(names(&children), expected(5));
+    assert!(children.cut);
+    assert!(children.error.is_none());
+    assert_eq!(calls, [(point(3), false), (point(6), true)]);
+}
+
+#[tokio::test]
+async fn a_single_page_over_the_limit_is_cut() {
+    let (children, calls) = collect(page(0, 3, false), vec![], 2).await;
+    let children = children.unwrap();
+    assert_eq!(names(&children), expected(2));
+    assert!(children.cut);
+    assert!(calls.is_empty());
+}
+
+#[tokio::test]
+async fn a_later_page_that_fails_keeps_the_earlier_nodes() {
+    let rest = vec![Ok(bad_page(StatusCode::BadContinuationPointInvalid))];
+    let (children, _) = collect(page(0, 3, true), rest, 100).await;
+    let children = children.unwrap();
+    assert_eq!(names(&children), expected(3));
+    assert_eq!(children.error.unwrap().code, ErrorCode::ConnectionError);
+}
+
+#[tokio::test]
+async fn an_empty_page_that_promises_more_ends_the_browse() {
+    let rest = vec![Ok(page(3, 3, true))];
+    let (children, calls) = collect(page(0, 3, true), rest, 100).await;
+    let children = children.unwrap();
+    assert_eq!(names(&children), expected(3));
+    assert!(children.error.is_some());
+    assert_eq!(calls, [(point(3), false), (point(3), true)]);
+}
+
+#[tokio::test]
+async fn a_request_that_fails_fails_the_browse() {
+    let rest = vec![Err(StatusCode::BadConnectionClosed)];
+    let (children, _) = collect(page(0, 3, true), rest, 100).await;
+    assert_eq!(children.unwrap_err().code, ErrorCode::ConnectionError);
+}
+
+#[test]
+fn a_browse_status_maps_to_a_framework_error() {
+    let code = |status| browse_status_error("ns=2;s=X", status).map(|e| e.code);
+    assert_eq!(code(StatusCode::Good), None);
+    assert_eq!(
+        code(StatusCode::BadNodeIdUnknown),
+        Some(ErrorCode::TagNotFound)
+    );
+    assert_eq!(
+        code(StatusCode::BadNoContinuationPoints),
+        Some(ErrorCode::ConnectionError)
+    );
+}
+
 // ── validate_write ────────────────────────────────────────────────────────
 
 #[test]

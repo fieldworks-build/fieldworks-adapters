@@ -316,7 +316,7 @@ impl OpcUaMcpServer {
     // ── browse ────────────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Browse the OPC-UA address space from a starting node. Returns child nodes with their NodeId, browse name, display name, and node class. Use discover_tags for tag metadata.",
+        description = "Browse the OPC-UA address space from a starting node. Returns child nodes with their NodeId, browse name, display name, and node class. Hard cap: 1000 nodes; truncated is true if the result may be incomplete. A node has children_error if its own children couldn't be read. Use discover_tags for tag metadata.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn browse(
@@ -340,7 +340,7 @@ impl OpcUaMcpServer {
         };
         let depth = p.depth.unwrap_or(1).min(5);
 
-        let entries = match browse_flat(&session, start, depth).await {
+        let (entries, truncated) = match browse_flat(&session, start, depth).await {
             Ok(e) => e,
             Err(e) => return Ok(fw_error(e)),
         };
@@ -348,22 +348,29 @@ impl OpcUaMcpServer {
         let result: Vec<serde_json::Value> = entries
             .into_iter()
             .map(|e| {
-                json!({
+                let mut entry = json!({
                     "node_id": e.node_id,
                     "browse_name": e.browse_name,
                     "display_name": e.display_name,
                     "node_class": e.node_class,
-                })
+                });
+                if let Some(error) = e.children_error {
+                    entry["children_error"] = serde_json::to_value(error).unwrap();
+                }
+                entry
             })
             .collect();
 
-        Ok(CallToolResult::structured(json!({ "entries": result })))
+        Ok(CallToolResult::structured(json!({
+            "entries": result,
+            "truncated": truncated,
+        })))
     }
 
     // ── get_node_tree ─────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Return a nested view of the OPC-UA address space. Intentionally slow — use only for topology onboarding. Hard cap: 1000 nodes. Use browse for incremental exploration. Keys are display names; when siblings share one, all but the first also have their NodeId in the key, e.g. 'Pump (ns=2;s=P2)'.",
+        description = "Return a nested view of the OPC-UA address space. Intentionally slow — use only for topology onboarding. Hard cap: 1000 nodes; truncated is true if the tree may be incomplete, so start lower with root_node. A node has children_error if its own children couldn't be read. Use browse for incremental exploration. Keys are display names; when siblings share one, all but the first also have their NodeId in the key, e.g. 'Pump (ns=2;s=P2)'.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn get_node_tree(
@@ -391,15 +398,14 @@ impl OpcUaMcpServer {
         };
         let depth = p.depth.unwrap_or(3).min(6);
 
-        let mut count = 0usize;
-        let tree = browse_tree(&session, root, depth, units.as_ref(), &mut count).await;
-        let truncated = count >= 1000;
-
-        Ok(CallToolResult::structured(json!({
-            "tree": tree,
-            "node_count": count,
-            "truncated": truncated,
-        })))
+        match browse_tree(&session, root, depth, units.as_ref()).await {
+            Ok(found) => Ok(CallToolResult::structured(json!({
+                "tree": found.tree,
+                "node_count": found.node_count,
+                "truncated": found.truncated,
+            }))),
+            Err(e) => Ok(fw_error(e)),
+        }
     }
 
     // ── read_tag ──────────────────────────────────────────────────────────────
