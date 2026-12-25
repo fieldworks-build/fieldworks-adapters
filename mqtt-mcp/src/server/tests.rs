@@ -28,3 +28,46 @@ fn tool_annotations_declare_read_only_and_destructive() {
         }
     }
 }
+
+// ── Retained messages (fieldworks-adapters#27) ────────────────────────────
+
+fn message(payload: &str, retain: bool) -> ReceivedMessage {
+    ReceivedMessage {
+        topic: "t".into(),
+        payload: payload.into(),
+        timestamp: "2026-06-10T00:00:00.000Z".into(),
+        retain,
+    }
+}
+
+#[test]
+fn a_scan_entry_reports_quality_like_a_read() {
+    let live = scan_entry(&message("42.5", false));
+    assert_eq!(
+        live,
+        json!({"topic": "t", "last_value": 42.5, "quality": "good",
+               "timestamp": "2026-06-10T00:00:00.000Z", "retain": false})
+    );
+    let stored = scan_entry(&message("42.5", true));
+    assert_eq!(stored["quality"], "uncertain");
+    assert_eq!(stored["retain"], true);
+}
+
+#[test]
+fn a_scan_entry_uses_the_payloads_own_quality_and_timestamp() {
+    let payload = r#"{"value": 7, "quality": "bad", "timestamp": "2020-01-01T00:00:00.000Z"}"#;
+    let entry = scan_entry(&message(payload, false));
+    assert_eq!(entry["quality"], "bad");
+    assert_eq!(entry["timestamp"], "2020-01-01T00:00:00.000Z");
+}
+
+#[test]
+fn a_cached_value_is_uncertain_at_best() {
+    for (payload, expected) in [
+        ("1.5", Quality::Uncertain),
+        (r#"{"value": 1, "quality": "bad"}"#, Quality::Bad),
+    ] {
+        let cached = message(payload, false).to_vqt();
+        assert_eq!(from_cache(cached).quality, expected);
+    }
+}

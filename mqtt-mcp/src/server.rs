@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
 use crate::connection::{
-    self, build_topic_tree, load_topology, log_write_audit, parse_mqtt_payload,
+    self, await_reading, build_topic_tree, collect_latest, load_topology, log_write_audit,
     topology_tag_to_descriptor, validate_write, vqt_to_descriptor, ConnStatus, MqttConnection,
+    ReceivedMessage, Subscriptions,
 };
 use chrono::{SecondsFormat, Utc};
 use fieldworks_adapter_core::*;
@@ -138,6 +139,29 @@ fn not_connected(tag_id: Option<&str>) -> CallToolResult {
         tag_id: tag_id.map(str::to_string),
     })
 }
+
+/// One `scan` result.
+fn scan_entry(msg: &ReceivedMessage) -> serde_json::Value {
+    let vqt = msg.to_vqt();
+    json!({
+        "topic": msg.topic,
+        "last_value": vqt.value,
+        "quality": "good",
+        "timestamp": msg.timestamp,
+        "retain": msg.retain,
+    })
+}
+
+/// A value from the cache, for when no message arrived.
+fn from_cache(mut vqt: Vqt) -> Vqt {
+    vqt.quality = Quality::Uncertain; // stale
+    vqt
+}
+
+/// How long `read_tag` waits for any message.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long `read_tag` waits for a live message once it has the retained one.
+const LIVE_WAIT: Duration = Duration::from_secs(3);
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -292,6 +316,7 @@ impl MqttMcpServer {
             connected_at: Instant::now(),
             cache,
             msg_tx,
+            subscriptions: Subscriptions::default(),
             status_rx,
             last_error,
             topology,
@@ -413,11 +438,11 @@ impl MqttMcpServer {
             scan_duration_ms,
         }): Parameters<ScanParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (client, msg_tx) = {
+        let (client, msg_tx, subs) = {
             let inner = self.inner.lock().await;
             match inner.as_ref() {
                 None => return Ok(not_connected(None)),
-                Some(c) => (c.client.clone(), c.msg_tx.clone()),
+                Some(c) => (c.client.clone(), c.msg_tx.clone(), c.subscriptions.clone()),
             }
         };
 
@@ -428,41 +453,19 @@ impl MqttMcpServer {
         // the first flush of retained messages.
         let mut rx = msg_tx.subscribe();
 
-        if let Err(e) = client.subscribe(&pattern, QoS::AtMostOnce).await {
-            return Ok(fw_error(AdapterError {
-                code: ErrorCode::ConnectionError,
-                message: format!("Failed to subscribe to '{pattern}': {e}"),
-                tag_id: None,
-            }));
-        }
-
-        let mut seen: HashMap<String, serde_json::Value> = HashMap::new();
-
-        let _ = tokio::time::timeout(duration, async {
-            loop {
-                match rx.recv().await {
-                    Ok(msg) => {
-                        let entry = json!({
-                            "topic": msg.topic,
-                            "last_value": parse_mqtt_payload(&msg.topic, &msg.payload, &msg.timestamp).value,
-                            "quality": "good",
-                            "timestamp": msg.timestamp,
-                            "retain": msg.retain,
-                        });
-                        seen.insert(msg.topic, entry);
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("scan receiver lagged, missed {n} messages");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
+        let _subscription = match subs.open(&client, &pattern).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(fw_error(AdapterError {
+                    code: ErrorCode::ConnectionError,
+                    message: format!("Failed to subscribe to '{pattern}': {e}"),
+                    tag_id: None,
+                }))
             }
-        })
-        .await;
+        };
 
-        let _ = client.unsubscribe(&pattern).await;
-
-        let entries: Vec<serde_json::Value> = seen.into_values().collect();
+        let seen = collect_latest(&mut rx, duration).await;
+        let entries: Vec<serde_json::Value> = seen.values().map(scan_entry).collect();
         Ok(CallToolResult::structured(json!({ "entries": entries })))
     }
 
@@ -481,11 +484,11 @@ impl MqttMcpServer {
             include_values,
         }): Parameters<GetTopicTreeParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (client, msg_tx) = {
+        let (client, msg_tx, subs) = {
             let inner = self.inner.lock().await;
             match inner.as_ref() {
                 None => return Ok(not_connected(None)),
-                Some(c) => (c.client.clone(), c.msg_tx.clone()),
+                Some(c) => (c.client.clone(), c.msg_tx.clone(), c.subscriptions.clone()),
             }
         };
 
@@ -502,47 +505,31 @@ impl MqttMcpServer {
 
         let mut rx = msg_tx.subscribe();
 
-        if let Err(e) = client.subscribe(&wildcard, QoS::AtMostOnce).await {
-            return Ok(fw_error(AdapterError {
-                code: ErrorCode::ConnectionError,
-                message: format!("Failed to subscribe to '{wildcard}': {e}"),
-                tag_id: None,
-            }));
-        }
-
-        let mut seen: HashMap<String, serde_json::Value> = HashMap::new();
-
-        let _ = tokio::time::timeout(duration, async {
-            loop {
-                match rx.recv().await {
-                    Ok(msg) => {
-                        let leaf = if include_vals {
-                            let vqt = parse_mqtt_payload(&msg.topic, &msg.payload, &msg.timestamp);
-                            json!({
-                                "tag_id": vqt.tag_id,
-                                "value": vqt.value,
-                                "quality": vqt.quality,
-                                "timestamp": vqt.timestamp,
-                                "units": vqt.units,
-                            })
-                        } else {
-                            json!({ "tag_id": msg.topic })
-                        };
-                        seen.insert(msg.topic, leaf);
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("get_topic_tree receiver lagged, missed {n} messages");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
+        let _subscription = match subs.open(&client, &wildcard).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(fw_error(AdapterError {
+                    code: ErrorCode::ConnectionError,
+                    message: format!("Failed to subscribe to '{wildcard}': {e}"),
+                    tag_id: None,
+                }))
             }
-        })
-        .await;
+        };
 
-        let _ = client.unsubscribe(&wildcard).await;
+        let leaves: HashMap<String, serde_json::Value> = collect_latest(&mut rx, duration)
+            .await
+            .into_iter()
+            .map(|(topic, msg)| {
+                let leaf = if include_vals {
+                    serde_json::to_value(msg.to_vqt()).unwrap()
+                } else {
+                    json!({ "tag_id": msg.topic })
+                };
+                (topic, leaf)
+            })
+            .collect();
 
-        let tree = build_topic_tree(seen);
-        Ok(CallToolResult::structured(tree))
+        Ok(CallToolResult::structured(build_topic_tree(leaves)))
     }
 
     // ── read_tag ──────────────────────────────────────────────────────────────
@@ -557,11 +544,16 @@ impl MqttMcpServer {
         &self,
         Parameters(ReadTagParams { tag_id }): Parameters<ReadTagParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (client, cache, msg_tx) = {
+        let (client, cache, msg_tx, subs) = {
             let inner = self.inner.lock().await;
             match inner.as_ref() {
                 None => return Ok(not_connected(Some(&tag_id))),
-                Some(c) => (c.client.clone(), c.cache.clone(), c.msg_tx.clone()),
+                Some(c) => (
+                    c.client.clone(),
+                    c.cache.clone(),
+                    c.msg_tx.clone(),
+                    c.subscriptions.clone(),
+                ),
             }
         };
 
@@ -569,43 +561,26 @@ impl MqttMcpServer {
         // the retained message that the broker pushes immediately after SUBSCRIBE.
         let mut rx = msg_tx.subscribe();
 
-        if let Err(e) = client.subscribe(&tag_id, QoS::AtMostOnce).await {
-            return Ok(fw_error(AdapterError {
-                code: ErrorCode::ConnectionError,
-                message: format!("Failed to subscribe to '{tag_id}': {e}"),
-                tag_id: Some(tag_id),
-            }));
-        }
-
-        let topic = tag_id.clone();
-        let result = tokio::time::timeout(Duration::from_secs(10), async move {
-            loop {
-                match rx.recv().await {
-                    Ok(msg) if msg.topic == topic => return Some(msg),
-                    Ok(_) => continue,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                }
+        let _subscription = match subs.open(&client, &tag_id).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(fw_error(AdapterError {
+                    code: ErrorCode::ConnectionError,
+                    message: format!("Failed to subscribe to '{tag_id}': {e}"),
+                    tag_id: Some(tag_id),
+                }))
             }
-        })
-        .await;
+        };
 
-        let _ = client.unsubscribe(&tag_id).await;
-
-        match result {
-            Ok(Some(msg)) => {
-                let vqt = parse_mqtt_payload(&msg.topic, &msg.payload, &msg.timestamp);
-                Ok(CallToolResult::structured(
-                    serde_json::to_value(&vqt).unwrap(),
-                ))
-            }
-            Ok(None) | Err(_) => {
+        match await_reading(&mut rx, &tag_id, READ_TIMEOUT, LIVE_WAIT).await {
+            Some(msg) => Ok(CallToolResult::structured(
+                serde_json::to_value(msg.to_vqt()).unwrap(),
+            )),
+            None => {
                 // Timeout: check the cache as a last resort (may have a value from a prior scan).
                 if let Some(cached) = cache.read().unwrap().get(&tag_id) {
-                    let mut vqt = cached.clone();
-                    vqt.quality = Quality::Uncertain; // stale
                     return Ok(CallToolResult::structured(
-                        serde_json::to_value(&vqt).unwrap(),
+                        serde_json::to_value(from_cache(cached.clone())).unwrap(),
                     ));
                 }
                 Ok(fw_error(AdapterError {

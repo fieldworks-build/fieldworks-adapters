@@ -1,11 +1,11 @@
 use chrono::{SecondsFormat, Utc};
 use fieldworks_adapter_core::*;
-use rumqttc::{AsyncClient, Event, EventLoop, Packet};
+use rumqttc::{AsyncClient, ClientError, Event, EventLoop, Packet, QoS};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, RwLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
@@ -27,6 +27,92 @@ pub struct ReceivedMessage {
     pub payload: String,
     pub timestamp: String,
     pub retain: bool,
+}
+
+impl ReceivedMessage {
+    /// The message as a VQT.
+    pub fn to_vqt(&self) -> Vqt {
+        parse_mqtt_payload(&self.topic, &self.payload, &self.timestamp)
+    }
+}
+
+// ── Reading from the broadcast channel ────────────────────────────────────────
+
+/// The current message for `topic`, or None if nothing arrives within `timeout`.
+pub async fn await_reading(
+    rx: &mut broadcast::Receiver<ReceivedMessage>,
+    topic: &str,
+    timeout: Duration,
+    _live_wait: Duration,
+) -> Option<ReceivedMessage> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            match rx.recv().await {
+                Ok(msg) if msg.topic == topic => return Some(msg),
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    })
+    .await
+    .unwrap_or(None)
+}
+
+/// The latest message per topic seen during `duration`.
+pub async fn collect_latest(
+    rx: &mut broadcast::Receiver<ReceivedMessage>,
+    duration: Duration,
+) -> HashMap<String, ReceivedMessage> {
+    let mut seen: HashMap<String, ReceivedMessage> = HashMap::new();
+    let _ = tokio::time::timeout(duration, async {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    seen.insert(msg.topic.clone(), msg);
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!("receiver lagged, missed {n} messages");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+    .await;
+    seen
+}
+
+// ── Subscriptions ─────────────────────────────────────────────────────────────
+
+/// Topic filters in use on the shared client.
+#[derive(Clone, Default)]
+pub struct Subscriptions {}
+
+/// One call's use of a topic filter, released on drop.
+pub struct Subscription {
+    client: AsyncClient,
+    filter: String,
+}
+
+impl Subscriptions {
+    /// Subscribe to `filter`; the broker then sends its retained messages.
+    pub async fn open(
+        &self,
+        client: &AsyncClient,
+        filter: &str,
+    ) -> Result<Subscription, ClientError> {
+        let subscription = Subscription {
+            client: client.clone(),
+            filter: filter.to_string(),
+        };
+        client.subscribe(filter, QoS::AtMostOnce).await?;
+        Ok(subscription)
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let _ = self.client.try_unsubscribe(&self.filter);
+    }
 }
 
 // ── Topology config ───────────────────────────────────────────────────────────
@@ -128,6 +214,7 @@ pub struct MqttConnection {
     pub cache: Arc<RwLock<HashMap<String, Vqt>>>,
     /// Broadcast channel used by read_tag and scan to receive incoming messages.
     pub msg_tx: broadcast::Sender<ReceivedMessage>,
+    pub subscriptions: Subscriptions,
     pub status_rx: watch::Receiver<ConnStatus>,
     pub last_error: Arc<Mutex<Option<String>>>,
     pub topology: TopologyConfig,
@@ -155,16 +242,19 @@ pub async fn run_event_loop(
             Ok(Event::Incoming(Packet::Publish(p))) => {
                 let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
                 let payload_str = String::from_utf8_lossy(&p.payload).to_string();
-                let vqt = parse_mqtt_payload(&p.topic, &payload_str, &timestamp);
-
-                cache.write().unwrap().insert(p.topic.clone(), vqt);
-
-                let _ = msg_tx.send(ReceivedMessage {
+                let msg = ReceivedMessage {
                     topic: p.topic,
                     payload: payload_str,
                     timestamp,
                     retain: p.retain,
-                });
+                };
+
+                cache
+                    .write()
+                    .unwrap()
+                    .insert(msg.topic.clone(), msg.to_vqt());
+
+                let _ = msg_tx.send(msg);
             }
             Ok(Event::Incoming(Packet::Disconnect)) => {
                 let _ = status_tx.send(ConnStatus::Error("disconnected by broker".into()));
