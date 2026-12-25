@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "fieldworks-adapter-core"
-version = "1.0.8"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",

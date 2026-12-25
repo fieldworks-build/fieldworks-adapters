@@ -151,12 +151,35 @@ pub fn data_value_to_vqt(node_id_str: &str, dv: &DataValue, units: &str) -> Vqt 
         .as_ref()
         .map(variant_to_tag_value)
         .unwrap_or(TagValue::Text("null".into()));
-    Vqt {
-        tag_id: node_id_str.to_string(),
-        value,
-        quality,
-        timestamp,
-        units: units.to_string(),
+    Vqt::new(node_id_str, value, quality, timestamp, units)
+}
+
+/// A current-value read as a VQT, saying whether the value is old if the
+/// server's status does. Not for history, whose values are all past ones.
+pub fn read_to_vqt(node_id_str: &str, dv: &DataValue, units: &str) -> Vqt {
+    let vqt = data_value_to_vqt(node_id_str, dv, units);
+    match dv.status.and_then(stale_from_status) {
+        Some(true) => vqt.mark_stale(),
+        Some(false) => vqt.mark_live(),
+        None => vqt,
+    }
+}
+
+/// Whether a status says the value is old. Most don't: even for good, the
+/// server only has to try for a fresh value.
+fn stale_from_status(code: StatusCode) -> Option<bool> {
+    // The low 16 bits are flags, such as limit and overflow, not the code.
+    let same = |other: StatusCode| (code.bits() ^ other.bits()) & 0xFFFF_0000 == 0;
+    if same(StatusCode::UncertainLastUsableValue)
+        || same(StatusCode::UncertainNoCommunicationLastUsableValue)
+    {
+        Some(true)
+    } else if same(StatusCode::UncertainSensorNotAccurate)
+        || same(StatusCode::UncertainEngineeringUnitsExceeded)
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 

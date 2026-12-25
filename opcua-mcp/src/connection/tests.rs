@@ -209,6 +209,43 @@ fn dv_to_vqt_bad_status_propagates() {
     assert_eq!(vqt.quality, Quality::Bad);
 }
 
+// ── Old readings (fieldworks-adapters#35) ─────────────────────────────────
+
+#[test]
+fn a_read_says_stale_only_when_the_status_does() {
+    for (status, stale) in [
+        (StatusCode::UncertainLastUsableValue, Some(true)),
+        (
+            StatusCode::UncertainNoCommunicationLastUsableValue,
+            Some(true),
+        ),
+        (StatusCode::UncertainSensorNotAccurate, Some(false)),
+        (StatusCode::UncertainEngineeringUnitsExceeded, Some(false)),
+        (StatusCode::UncertainInitialValue, None),
+        (StatusCode::Uncertain, None),
+        (StatusCode::Good, None),
+        (StatusCode::BadNoCommunication, None),
+    ] {
+        let dv = DataValue::new_now_status(Variant::Double(1.0), status);
+        let vqt = read_to_vqt("ns=2;s=X", &dv, "");
+        assert_eq!(vqt.stale, stale, "{status}");
+        assert_eq!(vqt.quality, status_code_to_quality(Some(status)));
+    }
+}
+
+#[test]
+fn a_status_with_flag_bits_still_says_stale() {
+    let flagged = StatusCode::from(StatusCode::UncertainLastUsableValue.bits() | 0x0480);
+    let dv = DataValue::new_now_status(Variant::Double(1.0), flagged);
+    assert_eq!(read_to_vqt("ns=2;s=X", &dv, "").stale, Some(true));
+}
+
+#[test]
+fn a_history_value_never_says_stale() {
+    let dv = DataValue::new_now_status(Variant::Double(1.0), StatusCode::UncertainLastUsableValue);
+    assert_eq!(data_value_to_vqt("ns=2;s=X", &dv, "").stale, None);
+}
+
 // ── validate_write ────────────────────────────────────────────────────────
 
 #[test]

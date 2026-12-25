@@ -86,18 +86,55 @@ fn error_code_roundtrips() {
 
 #[test]
 fn vqt_serializes_to_expected_shape() {
-    let vqt = Vqt {
-        tag_id: "factory/pump01/flow".into(),
-        value: TagValue::Float(312.7),
-        quality: Quality::Good,
-        timestamp: "2026-06-10T00:00:00.000Z".into(),
-        units: "m3/h".into(),
-    };
-    let v: serde_json::Value = serde_json::to_value(&vqt).unwrap();
-    assert_eq!(v["tag_id"], "factory/pump01/flow");
-    assert_eq!(v["value"], 312.7);
-    assert_eq!(v["quality"], "good");
-    assert_eq!(v["units"], "m3/h");
+    // Exactly the five required keys: `stale` is left out when unset.
+    assert_eq!(
+        serde_json::to_value(flow(Quality::Good)).unwrap(),
+        serde_json::json!({
+            "tag_id": "factory/pump01/flow",
+            "value": 312.7,
+            "quality": "good",
+            "timestamp": "2026-06-10T00:00:00.000Z",
+            "units": "m3/h",
+        })
+    );
+}
+
+fn flow(quality: Quality) -> Vqt {
+    Vqt::new(
+        "factory/pump01/flow",
+        TagValue::Float(312.7),
+        quality,
+        "2026-06-10T00:00:00.000Z",
+        "m3/h",
+    )
+}
+
+#[test]
+fn a_stale_value_is_never_good() {
+    for (before, after) in [
+        (Quality::Good, "uncertain"),
+        (Quality::Uncertain, "uncertain"),
+        (Quality::Bad, "bad"),
+    ] {
+        let v = serde_json::to_value(flow(before).mark_live().mark_stale()).unwrap();
+        assert_eq!(v["quality"], after);
+        assert_eq!(v["stale"], true);
+    }
+}
+
+#[test]
+fn a_live_value_keeps_its_quality() {
+    for q in [Quality::Good, Quality::Uncertain, Quality::Bad] {
+        let vqt = flow(q).mark_live();
+        assert_eq!((vqt.quality, vqt.stale), (q, Some(false)));
+    }
+}
+
+#[test]
+fn a_vqt_without_stale_still_reads() {
+    let json = serde_json::to_string(&flow(Quality::Good)).unwrap();
+    let back: Vqt = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.stale, None);
 }
 
 #[test]

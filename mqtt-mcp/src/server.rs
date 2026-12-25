@@ -142,7 +142,8 @@ fn not_connected(tag_id: Option<&str>) -> CallToolResult {
     })
 }
 
-/// One `scan` result: the reading, plus whether it is the broker's stored copy.
+/// One `scan` result: the reading, whether it is old, and whether it is the
+/// broker's stored copy.
 fn scan_entry(msg: &ReceivedMessage) -> serde_json::Value {
     let vqt = msg.to_vqt();
     json!({
@@ -150,13 +151,14 @@ fn scan_entry(msg: &ReceivedMessage) -> serde_json::Value {
         "last_value": vqt.value,
         "quality": vqt.quality,
         "timestamp": vqt.timestamp,
+        "stale": vqt.stale,
         "retain": msg.retain,
     })
 }
 
 /// A value from the cache, for when no message arrived.
 fn from_cache(vqt: Vqt) -> Vqt {
-    connection::possibly_stale(vqt)
+    vqt.mark_stale()
 }
 
 /// How long `write_tag` waits for the broker's acknowledgement.
@@ -436,8 +438,9 @@ impl MqttMcpServer {
         description = "Discover active MQTT topics by subscribing to a wildcard pattern and \
         collecting published messages over a defined observation window. \
         Returns the set of topics seen during the window with their last VQT. \
-        Quality uncertain with retain true means nothing was published during the window: \
-        the value is the broker's stored copy and may be old, whatever its timestamp says.",
+        Stale true means the value is old, whatever its timestamp says: with retain true, nothing \
+        was published during the window and the value is the broker's stored copy. \
+        Quality uncertain with stale false is a live value the publisher doubts.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn scan(
@@ -546,8 +549,9 @@ impl MqttMcpServer {
     #[tool(
         description = "Read the current value of a single tag by its MQTT topic path. \
         Waits up to 10 seconds for a message. If the broker only has a stored (retained) value, \
-        returns it after 3 seconds with quality uncertain: it may be old, whatever its timestamp \
-        says. Returns a VQT envelope. Quality is always present.",
+        returns it after 3 seconds with quality uncertain and stale true: it may be old, whatever \
+        its timestamp says. Stale false means the value is live. \
+        Returns a VQT envelope. Quality is always present.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn read_tag(

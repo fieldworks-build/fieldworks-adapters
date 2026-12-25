@@ -28,3 +28,14 @@ fn tool_annotations_declare_read_only_and_destructive() {
         }
     }
 }
+
+// ── Old readings (fieldworks-adapters#35) ─────────────────────────────────
+
+#[test]
+fn a_scan_entry_is_current() {
+    assert_eq!(
+        scan_entry("holding", 100, 1234u16, "2026-06-10T00:00:00.000Z"),
+        json!({"tag_id": "holding:100", "value": 1234, "quality": "good",
+               "timestamp": "2026-06-10T00:00:00.000Z", "stale": false})
+    );
+}

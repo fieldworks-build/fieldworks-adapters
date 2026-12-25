@@ -46,10 +46,11 @@ fn a_scan_entry_reports_quality_like_a_read() {
     assert_eq!(
         live,
         json!({"topic": "t", "last_value": 42.5, "quality": "good",
-               "timestamp": "2026-06-10T00:00:00.000Z", "retain": false})
+               "timestamp": "2026-06-10T00:00:00.000Z", "stale": false, "retain": false})
     );
     let stored = scan_entry(&message("42.5", true));
     assert_eq!(stored["quality"], "uncertain");
+    assert_eq!(stored["stale"], true);
     assert_eq!(stored["retain"], true);
 }
 
@@ -67,8 +68,8 @@ fn a_cached_value_is_uncertain_at_best() {
         ("1.5", Quality::Uncertain),
         (r#"{"value": 1, "quality": "bad"}"#, Quality::Bad),
     ] {
-        let cached = message(payload, false).to_vqt();
-        assert_eq!(from_cache(cached).quality, expected);
+        let cached = from_cache(message(payload, false).to_vqt());
+        assert_eq!((cached.quality, cached.stale), (expected, Some(true)));
     }
 }
 
