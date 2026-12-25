@@ -5,6 +5,12 @@ on:
     branches: ["main"]
   pull_request:
 
+# Naming bash turns on pipefail. Without it, a step that pipes into tee passes
+# when the command before the pipe fails (gh-39).
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
     name: Unit tests
