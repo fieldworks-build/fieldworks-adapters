@@ -89,10 +89,10 @@ write_permissions:
 
 **Write audit log:**
 
-Every successful `write_tag` call appends a JSON line to `write_audit.jsonl` in the working directory:
+Every write that leaves the adapter appends a JSON line to `write_audit.jsonl` in the working directory. `outcome` is `unknown` if the broker never acknowledged it ([details](mqtt-mcp/README.md#write-audit-log)):
 
 ```json
-{"timestamp":"2026-06-09T17:50:00.000Z","tag_id":"factory/pump01/speed_setpoint","value":45.0,"units":"Hz","operator_id":"ops-team","reason":"demand response adjustment"}
+{"timestamp":"2026-06-09T17:50:00.000Z","tag_id":"factory/pump01/speed_setpoint","value":45.0,"units":"Hz","operator_id":"ops-team","reason":"demand response adjustment","outcome":"acknowledged"}
 ```
 
 ## opcua-mcp
@@ -255,12 +255,12 @@ Shared library crate. Contains:
 cargo test --workspace
 ```
 
-**112 pure-logic unit tests** run without any broker or server:
+**Unit tests** run without any broker or server:
 
 | Crate | Tests | What's covered |
 |-------|-------|----------------|
 | `fieldworks-adapter-core` | 10 | Quality/TagValue/ErrorCode/Vqt/WriteValue serialization — snake_case, SCREAMING_SNAKE_CASE, untagged |
-| `mqtt-mcp` | 25 | `parse_mqtt_payload` (JSON paths, bool aliases, raw numeric, string fallback), `str_to_quality`, `build_topic_tree`, `validate_write` (range, units, type checks) |
+| `mqtt-mcp` | 56 | `parse_mqtt_payload` (JSON paths, bool aliases, raw numeric, string fallback), `str_to_quality`, `build_topic_tree`, `validate_write` (range, units, type checks), reconnects, write acknowledgement against a fake broker |
 | `opcua-mcp` | 32 | `parse_node_id`, `variant_to_tag_value` (all numeric arms, bool, string), `status_code_to_quality`, `data_value_to_vqt`, `validate_write`, `is_node_id_unknown`/`map_write_status_code` (status code regression tests) |
 | `modbus-mcp` | 45 | `parse_tag_id`, `registers_to_value`/`value_to_registers` (round trips incl. float32/int32 endianness), `map_exception_code`, `build_tag_tree`, `validate_write` |
 

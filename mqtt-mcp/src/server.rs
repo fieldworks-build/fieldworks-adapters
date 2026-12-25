@@ -2,8 +2,8 @@
 
 use crate::connection::{
     self, await_reading, build_topic_tree, collect_latest, load_topology, log_write_audit,
-    topology_tag_to_descriptor, validate_write, vqt_to_descriptor, ConnStatus, MqttConnection,
-    ReceivedMessage, Subscriptions,
+    topology_tag_to_descriptor, validate_write, vqt_to_descriptor, write_and_confirm, ConnStatus,
+    MqttConnection, ReceivedMessage, Subscriptions, Writes,
 };
 use chrono::{SecondsFormat, Utc};
 use fieldworks_adapter_core::*;
@@ -12,7 +12,7 @@ use rmcp::{
     model::{CallToolResult, Implementation, ProtocolVersion, ServerCapabilities, ServerConfig},
     schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler,
 };
-use rumqttc::{AsyncClient, MqttOptions, QoS};
+use rumqttc::{AsyncClient, MqttOptions};
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -159,6 +159,8 @@ fn from_cache(vqt: Vqt) -> Vqt {
     connection::possibly_stale(vqt)
 }
 
+/// How long `write_tag` waits for the broker's acknowledgement.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `read_tag` waits for any message.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `read_tag` waits for a live message once it has the retained one.
@@ -258,12 +260,14 @@ impl MqttMcpServer {
         let (status_tx, status_rx) = watch::channel(ConnStatus::Connecting);
         let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
+        let writes = Writes::default();
         let handle = tokio::spawn(connection::run_event_loop(
             event_loop,
             cache.clone(),
             msg_tx.clone(),
             status_tx,
             last_error.clone(),
+            writes.clone(),
         ));
 
         // Wait for ConnAck or error within timeout.
@@ -319,6 +323,7 @@ impl MqttMcpServer {
             cache,
             msg_tx,
             subscriptions: Subscriptions::default(),
+            writes,
             status_rx,
             last_error,
             topology,
@@ -627,7 +632,10 @@ impl MqttMcpServer {
     #[tool(
         description = "Write a value to an MQTT topic. Gated by topology write_permissions — \
         any tag not explicitly listed in write_permissions returns TAG_NOT_WRITABLE. \
-        Requires operator_id and reason; both are logged to write_audit.jsonl.",
+        Requires operator_id and reason; both are logged to write_audit.jsonl. \
+        Success means the broker acknowledged the message, not that the equipment \
+        acted on it. If the error says the tag may or may not have been written, \
+        read the tag before writing again.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -644,13 +652,13 @@ impl MqttMcpServer {
             reason,
         }): Parameters<WriteTagParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (client, topology_perm) = {
+        let (client, writes, topology_perm) = {
             let inner = self.inner.lock().await;
             match inner.as_ref() {
                 None => return Ok(not_connected(Some(&tag_id))),
                 Some(c) => {
                     let perm = c.topology.write_permissions.get(&tag_id).cloned();
-                    (c.client.clone(), perm)
+                    (c.client.clone(), c.writes.clone(), perm)
                 }
             }
         };
@@ -686,19 +694,17 @@ impl MqttMcpServer {
         })
         .to_string();
 
-        if let Err(e) = client
-            .publish(&tag_id, QoS::AtLeastOnce, false, payload.as_bytes())
-            .await
+        // The audit log entry is mandatory per conformance requirements.
+        let audit = {
+            let (tag_id, units) = (tag_id.clone(), units.clone());
+            let operator_id = operator_id.clone();
+            move |outcome| log_write_audit(&tag_id, &value, &units, &operator_id, &reason, outcome)
+        };
+        if let Err(e) =
+            write_and_confirm(&writes, &client, &tag_id, &payload, WRITE_TIMEOUT, audit).await
         {
-            return Ok(fw_error(AdapterError {
-                code: ErrorCode::ConnectionError,
-                message: format!("Publish to '{tag_id}' failed: {e}"),
-                tag_id: Some(tag_id),
-            }));
+            return Ok(fw_error(e));
         }
-
-        // Append audit log entry — mandatory per conformance requirements.
-        log_write_audit(&tag_id, &value, &units, &operator_id, &reason);
 
         Ok(CallToolResult::structured(json!({
             "tag_id": tag_id,

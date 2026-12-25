@@ -81,15 +81,30 @@ write_permissions:
 
 ## Write audit log
 
-Every successful `write_tag` call appends a JSON line to `write_audit.jsonl` in the working directory:
+Every write that leaves the adapter appends a JSON line to `write_audit.jsonl` in the working directory:
 
 ```json
-{"timestamp":"2026-06-09T17:50:00.000Z","tag_id":"factory/pump01/speed_setpoint","value":45.0,"units":"Hz","operator_id":"ops-team","reason":"demand response adjustment"}
+{"timestamp":"2026-06-09T17:50:00.000Z","tag_id":"factory/pump01/speed_setpoint","value":45.0,"units":"Hz","operator_id":"ops-team","reason":"demand response adjustment","outcome":"acknowledged"}
 ```
+
+`write_tag` waits up to 5 seconds for the broker to acknowledge the message:
+
+| What happened | `write_tag` returns | `outcome` in the log |
+|---|---|---|
+| The broker acknowledged it | the confirmation | `acknowledged` |
+| The connection was already down | `CONNECTION_ERROR`, "nothing was sent" | no entry |
+| The connection dropped first | `CONNECTION_ERROR`, "may or may not have been written" | `unknown` |
+| No acknowledgement in 5 seconds | `TIMEOUT`, "may or may not have been written" | `unknown` |
+
+After an `unknown` outcome, read the tag before writing again. The adapter never resends a write after a reconnect.
+
+An acknowledgement means the broker has the message. It doesn't mean the equipment acted on it, and an MQTT 3.1.1 broker may acknowledge a publish that its access rules then discard.
+
+Entries without an `outcome` were written before this field existed. They mean only that the write was queued.
 
 ## Testing
 
-25 pure-logic unit tests require no broker:
+The unit tests require no broker:
 
 ```bash
 cargo test -p mqtt-mcp
