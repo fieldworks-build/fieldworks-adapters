@@ -473,6 +473,7 @@ async fn the_event_loop_backs_off_and_names_the_client_id() {
         broadcast::channel(8).0,
         watch::channel(ConnStatus::Connecting).0,
         last_error.clone(),
+        Writes::default(),
     ));
     // Connects at 0 s, 0 s and 0.25 s; the fourth is due at 0.75 s.
     tokio::time::sleep(secs(0.5)).await;
@@ -480,4 +481,269 @@ async fn the_event_loop_backs_off_and_names_the_client_id() {
     assert_eq!(connects.load(Ordering::SeqCst), 3);
     let error = last_error.lock().unwrap().clone().unwrap();
     assert!(error.contains("client ID 'pump-room'"), "{error}");
+}
+
+// ── Writes (fieldworks-adapters#31) ───────────────────────────────────────
+
+/// What the fake broker does with each publish on its first connection. Later
+/// connections always acknowledge.
+#[derive(Clone, Copy, PartialEq)]
+enum OnPublish {
+    Acknowledge,
+    Ignore,
+    HangUp,
+    /// Hold the first, then acknowledge the second before it.
+    AcknowledgeInReverse,
+}
+
+/// Enough of an MQTT broker to answer publishes. Records what it receives.
+struct FakeBroker {
+    port: u16,
+    received: Arc<Mutex<Vec<String>>>,
+    connections: Arc<Mutex<usize>>,
+}
+
+async fn read_packet(socket: &mut tokio::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+    let kind = socket.read_u8().await.ok()?;
+    let (mut length, mut shift) = (0usize, 0);
+    loop {
+        let byte = socket.read_u8().await.ok()?;
+        length |= ((byte & 0x7f) as usize) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut body = vec![0; length];
+    socket.read_exact(&mut body).await.ok()?;
+    Some((kind, body))
+}
+
+impl FakeBroker {
+    /// `keep_session`: tell a reconnecting client its session was kept.
+    async fn start(on_publish: OnPublish, keep_session: bool) -> Self {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker = Self {
+            port: listener.local_addr().unwrap().port(),
+            received: Arc::default(),
+            connections: Arc::default(),
+        };
+        let (received, connections) = (broker.received.clone(), broker.connections.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                *connections.lock().unwrap() += 1;
+                let first = *connections.lock().unwrap() == 1;
+                let mut held = None;
+                while let Some((kind, body)) = read_packet(&mut socket).await {
+                    if kind >> 4 == 1 {
+                        let present = (keep_session && !first) as u8;
+                        socket.write_all(&[0x20, 2, present, 0]).await.unwrap();
+                    }
+                    if kind >> 4 != 3 {
+                        continue;
+                    }
+                    let topic = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let id = [body[2 + topic], body[3 + topic]];
+                    let payload = String::from_utf8(body[4 + topic..].to_vec()).unwrap();
+                    received.lock().unwrap().push(payload);
+                    let ack = |id: [u8; 2]| [0x40, 2, id[0], id[1]];
+                    match if first {
+                        on_publish
+                    } else {
+                        OnPublish::Acknowledge
+                    } {
+                        OnPublish::Acknowledge => socket.write_all(&ack(id)).await.unwrap(),
+                        OnPublish::Ignore => {}
+                        OnPublish::HangUp => break,
+                        OnPublish::AcknowledgeInReverse => match held.take() {
+                            None => held = Some(id),
+                            Some(earlier) => {
+                                socket.write_all(&ack(id)).await.unwrap();
+                                tokio::time::sleep(SHORT * 3).await;
+                                socket.write_all(&ack(earlier)).await.unwrap();
+                            }
+                        },
+                    }
+                }
+            }
+        });
+        broker
+    }
+
+    fn received(&self) -> Vec<String> {
+        self.received.lock().unwrap().clone()
+    }
+
+    async fn wait_for_connections(&self, n: usize) {
+        while *self.connections.lock().unwrap() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Long enough for anything left in a queue to arrive.
+        tokio::time::sleep(SHORT * 2).await;
+    }
+}
+
+/// An adapter's side of a connection, with its audit entries.
+struct Writer {
+    client: AsyncClient,
+    writes: Writes,
+    audited: Arc<Mutex<Vec<WriteOutcome>>>,
+}
+
+impl Writer {
+    fn new(port: u16, clean_session: bool) -> (Self, EventLoop) {
+        let mut options = rumqttc::MqttOptions::new("writer", "127.0.0.1", port);
+        options.set_clean_session(clean_session);
+        let (client, event_loop) = AsyncClient::new(options, 16);
+        let writer = Self {
+            client,
+            writes: Writes::default(),
+            audited: Arc::default(),
+        };
+        (writer, event_loop)
+    }
+
+    /// Run the event loop and wait until it is connected.
+    async fn run(&self, event_loop: EventLoop) {
+        let (status_tx, mut status) = watch::channel(ConnStatus::Connecting);
+        tokio::spawn(run_event_loop(
+            event_loop,
+            Arc::default(),
+            broadcast::channel(8).0,
+            status_tx,
+            Arc::default(),
+            self.writes.clone(),
+        ));
+        status
+            .wait_for(|s| *s == ConnStatus::Connected)
+            .await
+            .unwrap();
+    }
+
+    async fn write(&self, payload: &str, timeout: Duration) -> Result<(), AdapterError> {
+        let audited = self.audited.clone();
+        let audit = move |outcome| audited.lock().unwrap().push(outcome);
+        write_and_confirm(&self.writes, &self.client, "t", payload, timeout, audit).await
+    }
+
+    fn audited(&self) -> Vec<WriteOutcome> {
+        self.audited.lock().unwrap().clone()
+    }
+}
+
+async fn connected_writer(broker: &FakeBroker, clean_session: bool) -> Writer {
+    let (writer, event_loop) = Writer::new(broker.port, clean_session);
+    writer.run(event_loop).await;
+    writer
+}
+
+#[tokio::test]
+async fn an_acknowledged_write_is_confirmed_and_audited() {
+    let broker = FakeBroker::start(OnPublish::Acknowledge, false).await;
+    let writer = connected_writer(&broker, true).await;
+    for payload in ["1", "2"] {
+        assert!(writer.write(payload, LONG).await.is_ok());
+    }
+    assert_eq!(broker.received(), ["1", "2"]);
+    assert_eq!(writer.audited(), [WriteOutcome::Acknowledged; 2]);
+}
+
+#[tokio::test]
+async fn a_write_while_disconnected_is_refused_and_never_sent() {
+    let broker = FakeBroker::start(OnPublish::Acknowledge, false).await;
+    let (writer, event_loop) = Writer::new(broker.port, true);
+    let error = writer.write("1", LONG).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConnectionError);
+    assert!(error.message.contains("nothing was sent"), "{error:?}");
+    assert!(writer.audited().is_empty());
+
+    writer.run(event_loop).await;
+    broker.wait_for_connections(1).await;
+    assert!(broker.received().is_empty(), "{:?}", broker.received());
+}
+
+#[tokio::test]
+async fn a_write_whose_connection_drops_is_unknown_and_never_sent_again() {
+    for clean_session in [true, false] {
+        let broker = FakeBroker::start(OnPublish::HangUp, !clean_session).await;
+        let writer = connected_writer(&broker, clean_session).await;
+        let started = Instant::now();
+        let error = writer.write("1", LONG).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(error.code, ErrorCode::ConnectionError);
+        assert!(error.message.contains("may or may not"), "{error:?}");
+        assert_eq!(writer.audited(), [WriteOutcome::Unknown]);
+
+        broker.wait_for_connections(2).await;
+        assert_eq!(broker.received(), ["1"], "clean_session {clean_session}");
+        // The new connection works.
+        assert!(writer.write("2", LONG).await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn a_write_the_broker_never_acknowledges_times_out_as_unknown() {
+    let broker = FakeBroker::start(OnPublish::Ignore, false).await;
+    let writer = connected_writer(&broker, true).await;
+    let error = writer.write("1", SHORT).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert!(error.message.contains("may or may not"), "{error:?}");
+    assert_eq!(writer.audited(), [WriteOutcome::Unknown]);
+}
+
+#[tokio::test]
+async fn overlapping_writes_each_get_their_own_acknowledgement() {
+    let broker = FakeBroker::start(OnPublish::AcknowledgeInReverse, false).await;
+    let writer = connected_writer(&broker, true).await;
+    // The broker acknowledges the second at once and the first 180 ms later,
+    // so with 120 ms to wait only the second is confirmed.
+    let (first, second) = tokio::join!(writer.write("1", SHORT * 2), writer.write("2", SHORT * 2));
+    assert_eq!(broker.received(), ["1", "2"]);
+    assert_eq!(first.unwrap_err().code, ErrorCode::Timeout);
+    assert!(second.is_ok());
+}
+
+#[tokio::test]
+async fn a_cancelled_write_is_still_audited() {
+    let broker = FakeBroker::start(OnPublish::Ignore, false).await;
+    let writer = connected_writer(&broker, true).await;
+    let call = writer.write("1", SHORT * 2);
+    assert!(tokio::time::timeout(SHORT, call).await.is_err());
+    assert!(writer.audited().is_empty());
+    tokio::time::sleep(SHORT * 3).await;
+    assert_eq!(writer.audited(), [WriteOutcome::Unknown]);
+}
+
+#[tokio::test]
+async fn a_drop_empties_the_queue_of_writes_but_not_of_subscriptions() {
+    // Writes queued before the drop go; the loop never polls here, so they
+    // are all still in rumqttc's channel.
+    let (writer, mut event_loop) = Writer::new(1, false);
+    writer.writes.connected();
+    let outcome = writer.writes.send(&writer.client, "t", "1").unwrap();
+    writer.client.subscribe("t", QoS::AtMostOnce).await.unwrap();
+    writer.writes.dropped(&mut event_loop);
+    assert!(outcome.await.is_err(), "outcome unknown");
+    assert!(writer.writes.send(&writer.client, "t", "2").is_err());
+    event_loop.clean();
+    assert_eq!(event_loop.pending.len(), 1);
+    assert!(matches!(
+        event_loop.pending[0],
+        rumqttc::Request::Subscribe(_)
+    ));
+}
+
+#[test]
+fn an_audit_entry_records_the_outcome() {
+    for (outcome, expected) in [
+        (WriteOutcome::Acknowledged, "acknowledged"),
+        (WriteOutcome::Unknown, "unknown"),
+    ] {
+        let entry = audit_entry("t", &serde_json::json!(4.5), "Hz", "op", "why", outcome);
+        assert_eq!(entry["outcome"], expected);
+        assert_eq!(entry["value"], 4.5);
+    }
 }

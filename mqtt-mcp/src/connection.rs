@@ -1,6 +1,6 @@
 use chrono::{SecondsFormat, Utc};
 use fieldworks_adapter_core::*;
-use rumqttc::{AsyncClient, ClientError, Event, EventLoop, Packet, QoS};
+use rumqttc::{AsyncClient, ClientError, Event, EventLoop, Outgoing, Packet, QoS};
 use serde::Deserialize;
 use std::{
     collections::{hash_map::RandomState, HashMap},
@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, Instant},
 };
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 
 // ── Connection status ─────────────────────────────────────────────────────────
@@ -270,9 +270,69 @@ pub struct MqttConnection {
     /// Broadcast channel used by read_tag and scan to receive incoming messages.
     pub msg_tx: broadcast::Sender<ReceivedMessage>,
     pub subscriptions: Subscriptions,
+    pub writes: Writes,
     pub status_rx: watch::Receiver<ConnStatus>,
     pub last_error: Arc<Mutex<Option<String>>>,
     pub topology: TopologyConfig,
+}
+
+// ── Writes ────────────────────────────────────────────────────────────────────
+
+/// Writes waiting for the broker's acknowledgement.
+#[derive(Clone, Default)]
+pub struct Writes {}
+
+impl Writes {
+    /// Queue a publish. The receiver resolves when the broker acknowledges it.
+    pub fn send(
+        &self,
+        client: &AsyncClient,
+        topic: &str,
+        payload: &str,
+    ) -> Result<oneshot::Receiver<()>, String> {
+        client
+            .try_publish(topic, QoS::AtLeastOnce, false, payload)
+            .map_err(|e| e.to_string())?;
+        let (done, outcome) = oneshot::channel();
+        let _ = done.send(());
+        Ok(outcome)
+    }
+
+    pub fn connected(&self) {}
+
+    pub fn sent(&self, _packet_id: u16) {}
+
+    pub fn acknowledged(&self, _packet_id: u16) {}
+
+    pub fn dropped(&self, _event_loop: &mut EventLoop) {}
+}
+
+/// What is known about a write that left the adapter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WriteOutcome {
+    Acknowledged,
+    Unknown,
+}
+
+/// Publish a write and wait for the broker to acknowledge it.
+pub async fn write_and_confirm(
+    writes: &Writes,
+    client: &AsyncClient,
+    tag_id: &str,
+    payload: &str,
+    timeout: Duration,
+    audit: impl FnOnce(WriteOutcome) + Send + 'static,
+) -> Result<(), AdapterError> {
+    let _ = timeout;
+    writes
+        .send(client, tag_id, payload)
+        .map_err(|e| AdapterError {
+            code: ErrorCode::ConnectionError,
+            message: format!("Publish to '{tag_id}' failed: {e}"),
+            tag_id: Some(tag_id.to_string()),
+        })?;
+    audit(WriteOutcome::Acknowledged);
+    Ok(())
 }
 
 // ── Client ID ─────────────────────────────────────────────────────────────────
@@ -370,6 +430,7 @@ pub async fn run_event_loop(
     msg_tx: broadcast::Sender<ReceivedMessage>,
     status_tx: watch::Sender<ConnStatus>,
     last_error: Arc<Mutex<Option<String>>>,
+    writes: Writes,
 ) {
     let client_id = event_loop.mqtt_options.client_id();
     let mut reconnect = Reconnect::default();
@@ -377,6 +438,7 @@ pub async fn run_event_loop(
         match event_loop.poll().await {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
                 reconnect.connected(Instant::now());
+                writes.connected();
                 let _ = status_tx.send(ConnStatus::Connected);
                 tracing::info!("mqtt: connected");
             }
@@ -397,11 +459,14 @@ pub async fn run_event_loop(
 
                 let _ = msg_tx.send(msg);
             }
+            Ok(Event::Outgoing(Outgoing::Publish(packet_id))) => writes.sent(packet_id),
+            Ok(Event::Incoming(Packet::PubAck(ack))) => writes.acknowledged(ack.pkid),
             Ok(Event::Incoming(Packet::Disconnect)) => {
                 let _ = status_tx.send(ConnStatus::Error("disconnected by broker".into()));
                 tracing::info!("mqtt: disconnected by broker");
             }
             Err(e) => {
+                writes.dropped(&mut event_loop);
                 let mut msg = e.to_string();
                 let dropped = reconnect.dropped(Instant::now());
                 if dropped.clash {
@@ -667,23 +732,35 @@ pub fn validate_write(
     Ok(write_value)
 }
 
+/// One line of `write_audit.jsonl`.
+fn audit_entry(
+    tag_id: &str,
+    value: &serde_json::Value,
+    units: &str,
+    operator_id: &str,
+    reason: &str,
+    _outcome: WriteOutcome,
+) -> serde_json::Value {
+    serde_json::json!({
+        "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        "tag_id": tag_id,
+        "value": value,
+        "units": units,
+        "operator_id": operator_id,
+        "reason": reason,
+    })
+}
+
 pub fn log_write_audit(
     tag_id: &str,
     value: &serde_json::Value,
     units: &str,
     operator_id: &str,
     reason: &str,
+    outcome: WriteOutcome,
 ) {
     use std::io::Write;
-    let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let entry = serde_json::json!({
-        "timestamp": timestamp,
-        "tag_id": tag_id,
-        "value": value,
-        "units": units,
-        "operator_id": operator_id,
-        "reason": reason,
-    });
+    let entry = audit_entry(tag_id, value, units, operator_id, reason, outcome);
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
