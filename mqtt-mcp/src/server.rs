@@ -632,7 +632,10 @@ impl MqttMcpServer {
     #[tool(
         description = "Write a value to an MQTT topic. Gated by topology write_permissions — \
         any tag not explicitly listed in write_permissions returns TAG_NOT_WRITABLE. \
-        Requires operator_id and reason; both are logged to write_audit.jsonl.",
+        Requires operator_id and reason; both are logged to write_audit.jsonl. \
+        Success means the broker acknowledged the message, not that the equipment \
+        acted on it. If the error says the tag may or may not have been written, \
+        read the tag before writing again.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

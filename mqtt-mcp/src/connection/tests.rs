@@ -747,3 +747,28 @@ fn an_audit_entry_records_the_outcome() {
         assert_eq!(entry["value"], 4.5);
     }
 }
+
+#[tokio::test]
+async fn events_left_from_a_dropped_connection_do_not_confirm_a_later_write() {
+    use rumqttc::PubAck;
+    let (writer, mut event_loop) = Writer::new(1, true);
+    writer.writes.connected();
+    let first = writer.writes.send(&writer.client, "t", "1").unwrap();
+    let second = writer.writes.send(&writer.client, "t", "2").unwrap();
+    // rumqttc sent both and read the first's acknowledgement, then failed
+    // before handing any of it over.
+    let events = &mut event_loop.state.events;
+    events.push_back(Event::Outgoing(Outgoing::Publish(1)));
+    events.push_back(Event::Outgoing(Outgoing::Publish(2)));
+    events.push_back(Event::Incoming(Packet::PubAck(PubAck::new(1))));
+    events.push_back(Event::Incoming(Packet::PingResp));
+
+    writer.writes.dropped(&mut event_loop);
+    assert!(first.await.is_ok(), "the broker did acknowledge it");
+    assert!(second.await.is_err());
+    assert_eq!(
+        event_loop.state.events,
+        [Event::Incoming(Packet::PingResp)],
+        "nothing left that a later write could be matched to"
+    );
+}

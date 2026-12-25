@@ -53,7 +53,7 @@ CI runs the unit job (what `scripts/verify.sh` runs) and the conformance job on 
 | Crate | Status |
 |---|---|
 | `fieldworks-adapter-core` | Complete — shared types, VQT envelope, `FieldworksAdapter` trait |
-| `mqtt-mcp` | Complete — MQTT v3.1.1/v5.0, 47 unit tests |
+| `mqtt-mcp` | Complete — MQTT v3.1.1/v5.0, 56 unit tests |
 | `opcua-mcp` | Complete — OPC-UA via async-opcua 0.18, 33 unit tests. `sim/` has a fixture asyncua server for local/CI testing |
 | `modbus-mcp` | Complete — Modbus TCP via tokio-modbus 0.17, 46 unit tests. `sim/` has a fixture pymodbus simulator for local/CI testing |
 | `dnp3-mcp` | Stub — deferred, no viable OSS Rust DNP3 crate exists (see fieldworks-adapters#6) |
@@ -107,7 +107,7 @@ An adapter is conformant when it:
 2. Returns VQT envelopes from all data reads
 3. Returns one of the seven `ErrorCode` values on failure
 4. Returns `HISTORY_UNAVAILABLE` from `read_tag_history` if protocol doesn't support it
-5. Appends to `write_audit.jsonl` on every successful write
+5. Appends to `write_audit.jsonl` on every successful write (mqtt-mcp also logs a write whose outcome is unknown)
 6. Lists supported tools in `capabilities` field of `get_server_info`
 
 ## topology.yaml (optional, per adapter)

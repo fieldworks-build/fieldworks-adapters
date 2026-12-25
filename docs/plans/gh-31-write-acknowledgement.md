@@ -1,6 +1,6 @@
 # Plan: Confirm an MQTT write only when the broker acknowledges it
 
-Issue: #31 · Status: accepted · Accepted: 2026-12-25
+Issue: #31 · Status: done · Accepted: 2026-12-25
 
 ## Intent
 `write_tag` reports a write as done only once the broker has it. Otherwise it returns an error,
@@ -120,4 +120,9 @@ A release is separate and yours to call.
 - `scripts/verify.sh` ends with `VERIFY OK`.
 
 ## Changes during build
-(Empty when the plan is written. Add a line when implementation departs from the plan.)
+- On a drop, `Writes` also takes the publish and acknowledgement events that rumqttc had not yet
+  handed over. rumqttc keeps them across a reconnect, where an old packet ID or acknowledgement
+  could have confirmed a later write. A test for this was added after the locked tests passed.
+- It also discards a publish rumqttc was holding back because its packet ID was still in use.
+- No tests in `server/tests.rs`: `write_and_confirm()` holds the behaviour, so the tests sit beside
+  it in `connection/tests.rs`.
