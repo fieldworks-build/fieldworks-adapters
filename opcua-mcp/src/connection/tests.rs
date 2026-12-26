@@ -948,3 +948,82 @@ async fn a_write_is_only_sent_while_connected() {
         assert!(err.message.contains("nothing was sent"), "{}", err.message);
     }
 }
+
+// ── Pages of a large folder (#48) ─────────────────────────────────────────
+
+/// The entries and next offset for a folder of `total`, `size` nodes a page.
+async fn browse_folder(total: usize, offset: usize, size: usize) -> (Vec<String>, Option<usize>) {
+    let mut from = 0;
+    let mut pages = Vec::new();
+    while from < total || pages.is_empty() {
+        let to = (from + 3).min(total);
+        pages.push(page(from, to, to < total));
+        from = to.max(1);
+    }
+    let first = pages.remove(0);
+    let (children, _) = collect(first, pages.into_iter().map(Ok).collect(), offset + size).await;
+    let (entries, next) = page_of(children.unwrap(), offset).unwrap();
+    (entries.into_iter().map(|e| e.node_id).collect(), next)
+}
+
+#[tokio::test]
+async fn pages_of_a_folder_cover_it_once() {
+    for (total, sizes) in [
+        (12, vec![5, 5, 2]),
+        (10, vec![5, 5]),
+        (5, vec![5]),
+        (0, vec![0]),
+    ] {
+        let (mut found, mut got, mut offset) = (Vec::new(), Vec::new(), 0);
+        loop {
+            let (entries, next) = browse_folder(total, offset, 5).await;
+            got.push(entries.len());
+            found.extend(entries);
+            match next {
+                Some(n) => offset = n,
+                None => break,
+            }
+        }
+        assert_eq!(found, expected(total));
+        assert_eq!(got, sizes, "{total} nodes");
+    }
+}
+
+#[tokio::test]
+async fn an_offset_past_the_end_is_empty() {
+    assert_eq!(browse_folder(7, 7, 5).await, (vec![], None));
+    assert_eq!(browse_folder(7, 100, 5).await, (vec![], None));
+}
+
+// A folder may link to a node twice. Both links keep their place, so an offset
+// means the same thing on every call.
+#[test]
+fn a_repeated_link_keeps_its_place() {
+    let children = |limit: usize| {
+        let mut references = page(0, 2, false).references.unwrap();
+        references.extend(page(0, 2, false).references.unwrap());
+        let cut = references.len() > limit;
+        references.truncate(limit);
+        Children {
+            references,
+            cut,
+            error: None,
+        }
+    };
+    let ids = |entries: Vec<BrowseEntry>| -> Vec<String> {
+        entries.into_iter().map(|e| e.node_id).collect()
+    };
+    let (first, next) = page_of(children(3), 0).unwrap();
+    assert_eq!(ids(first), ["ns=2;s=L0", "ns=2;s=L1", "ns=2;s=L0"]);
+    assert_eq!(next, Some(3));
+    let (second, next) = page_of(children(6), 3).unwrap();
+    assert_eq!(ids(second), ["ns=2;s=L1"]);
+    assert_eq!(next, None);
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_read_is_an_error() {
+    let (children, _) = collect(bad_page(StatusCode::BadNodeIdUnknown), vec![], 5).await;
+    let err = page_of(children.unwrap(), 0).unwrap_err();
+    assert_eq!(err.code, ErrorCode::TagNotFound);
+}
