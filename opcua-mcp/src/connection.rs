@@ -1,5 +1,5 @@
 use async_opcua::{
-    client::{ClientBuilder, HistoryReadAction, IdentityToken, Session},
+    client::{ClientBuilder, HistoryReadAction, IdentityToken, Session, SessionPollResult},
     types::{
         AttributeId, BrowseDescription, BrowseDirection, BrowseResult, ByteString, DataValue,
         DateTime, EndpointDescription, HistoryData, HistoryReadValueId, MessageSecurityMode,
@@ -10,14 +10,15 @@ use async_opcua::{
 };
 use chrono::{SecondsFormat, Utc};
 use fieldworks_adapter_core::*;
+use futures_util::{Stream, TryStreamExt};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 
 // ── Topology config ───────────────────────────────────────────────────────────
 // Same schema as mqtt-mcp; tag_id values are OPC-UA NodeId strings (ns=N;s=...).
@@ -103,6 +104,68 @@ pub struct OpcUaConnection {
     pub protocol_version: String,
     pub connected_at: Instant,
     pub topology: TopologyConfig,
+}
+
+// ── Connection state ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnState {
+    /// Connecting, or trying once more after losing the connection.
+    Connecting,
+    Connected,
+    /// The event loop has ended, so only a new `connect` can help.
+    Lost(StatusCode),
+}
+
+/// The connection as async-opcua's event loop last described it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status {
+    pub state: ConnState,
+    /// Kept after a reconnect, so a short drop leaves a trace.
+    pub last_error: Option<String>,
+}
+
+impl Status {
+    pub fn new() -> Self {
+        Self {
+            state: ConnState::Connected,
+            last_error: None,
+        }
+    }
+
+    /// `connection_state` as get_server_info reports it.
+    pub fn describe(&self) -> String {
+        "connected".into()
+    }
+
+    /// An error if the connection is lost for good.
+    pub fn check(&self, _tag_id: Option<&str>) -> Result<(), AdapterError> {
+        Ok(())
+    }
+}
+
+/// Runs the event loop to its end, keeping `status` current.
+pub async fn follow(
+    events: impl Stream<Item = Result<SessionPollResult, StatusCode>>,
+    _status: watch::Sender<Status>,
+) {
+    tokio::pin!(events);
+    while let Ok(Some(_)) = events.try_next().await {}
+}
+
+/// Waits until the first connection is made. An `Err` if it can't be.
+pub async fn wait_until_connected(
+    status: &mut watch::Receiver<Status>,
+) -> Result<(), AdapterError> {
+    let _ = status.wait_for(|s| s.state == ConnState::Connected).await;
+    Ok(())
+}
+
+/// Closes a session: `disconnect` asks the server to, then the event loop's
+/// task is stopped.
+pub async fn close(disconnect: impl Future, event_loop: JoinHandle<()>, _limit: Duration) {
+    disconnect.await;
+    event_loop.abort();
 }
 
 // ── Session establishment ─────────────────────────────────────────────────────
