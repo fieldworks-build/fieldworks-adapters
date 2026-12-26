@@ -572,7 +572,7 @@ impl OpcUaMcpServer {
     // ── write_tag ─────────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Write a value to an OPC-UA Variable node. Gated by topology write_permissions. Requires operator_id and reason for audit trail.",
+        description = "Write a value to an OPC-UA Variable node. Gated by topology write_permissions. Requires operator_id and reason; both are logged to write_audit.jsonl. Success means the server confirmed the write. If the error says the tag may or may not have been written, read the tag before writing again.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -585,12 +585,12 @@ impl OpcUaMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let (session, status, perm) = {
             let guard = self.inner.lock().await;
-            match usable(&guard, Some(&p.tag_id)) {
-                Ok(c) => {
+            match guard.as_ref() {
+                Some(c) => {
                     let perm = c.topology.write_permissions.get(&p.tag_id).cloned();
                     (c.session.clone(), c.status.clone(), perm)
                 }
-                Err(e) => return Ok(fw_error(e)),
+                None => return Ok(fw_error(no_connection(Some(&p.tag_id)))),
             }
         };
 

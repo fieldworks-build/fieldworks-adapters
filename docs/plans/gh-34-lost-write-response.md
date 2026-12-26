@@ -1,6 +1,6 @@
 # Plan: Log a write whose response was lost, in opcua-mcp and modbus-mcp
 
-Issue: #34 · Status: accepted · Accepted: 2026-12-26
+Issue: #34 · Status: done · Accepted: 2026-12-26
 
 ## Intent
 A write that may have reached the equipment always leaves an audit entry, and the caller is told the
@@ -95,4 +95,6 @@ Reproduced with a proxy (OPC-UA) and a fake device (Modbus) that take the write 
 - Conformance passes for both. `scripts/verify.sh` ends with `VERIFY OK`.
 
 ## Changes during build
-(none yet)
+- **opcua-mcp also refuses a write while a drop is being retried**, "nothing was sent". The write couldn't
+  have gone out, and waiting for the retry would hide the drop.
+- `REVIEW.md` says the audit rule too, so it changed with `CLAUDE.md`.
