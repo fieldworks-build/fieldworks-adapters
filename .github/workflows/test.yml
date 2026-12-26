@@ -154,10 +154,12 @@ jobs:
       - name: fieldworks test-adapter — modbus-mcp (static + live connection)
         # Runs from sim/ for the fixture topology (holding:210 is writable,
         # 0-100 Hz). Modbus scan needs a register range: --scan-args.
+        # The tree's values are the one check that may skip: modbus-mcp's tree
+        # has none, which Part I allows (fieldworks-core#60).
         working-directory: modbus-mcp/sim
         run: |
           fieldworks test-adapter --command "$GITHUB_WORKSPACE/target/debug/modbus-mcp" \
             --host localhost --port 5502 \
             --write-tag holding:210 --invalid-value 1e9 \
             --scan-args '{"register_type": "holding", "start_address": 100, "count": 4}' | tee report.txt
-          ! grep '^\[SKIP\]' report.txt
+          ! grep '^\[SKIP\]' report.txt | grep -v 'get_topic_tree/get_node_tree: values'
