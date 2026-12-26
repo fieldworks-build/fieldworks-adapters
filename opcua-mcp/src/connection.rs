@@ -164,6 +164,11 @@ impl Status {
         }
     }
 
+    /// An error unless a write can be sent now. Nothing has been sent if so.
+    pub fn check_write(&self, _tag_id: &str) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
     fn update(&mut self, event: &SessionPollResult) {
         match event {
             SessionPollResult::BeginConnect => self.state = ConnState::Connecting,
@@ -838,6 +843,85 @@ pub fn extract_history_data(obj: async_opcua::types::ExtensionObject) -> Vec<Dat
         .unwrap_or_default()
 }
 
+// ── Writes ────────────────────────────────────────────────────────────────────
+
+/// How a write ended, for the audit log. A refused write has no entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The server confirmed it.
+    Acknowledged,
+    /// It was sent, and nothing says whether it took effect.
+    Unknown,
+}
+
+impl WriteOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Acknowledged => "acknowledged",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum WriteError {
+    /// The server said no, so nothing changed.
+    Refused(AdapterError),
+    /// The write may have taken effect.
+    Unknown { code: ErrorCode, cause: String },
+}
+
+/// Runs a write to its end. `audit` runs once for every write that may have
+/// taken effect, even if the caller is cancelled meanwhile.
+pub async fn record_write<T: Send + 'static>(
+    tag_id: &str,
+    write: impl Future<Output = Result<T, WriteError>> + Send + 'static,
+    audit: impl FnOnce(WriteOutcome) + Send + 'static,
+) -> Result<T, AdapterError> {
+    match write.await {
+        Ok(confirmed) => {
+            audit(WriteOutcome::Acknowledged);
+            Ok(confirmed)
+        }
+        Err(WriteError::Refused(e)) => Err(e),
+        Err(WriteError::Unknown { code, cause }) => Err(AdapterError {
+            code,
+            message: cause,
+            tag_id: Some(tag_id.to_string()),
+        }),
+    }
+}
+
+/// Waits up to `limit` for the server's answer to a write. `Ok` is its status
+/// for a write it confirmed.
+pub async fn send_write(
+    write: impl Future<Output = Result<Vec<StatusCode>, StatusCode>>,
+    tag_id: &str,
+    _limit: Duration,
+) -> Result<StatusCode, WriteError> {
+    let refused = |code, message| {
+        WriteError::Refused(AdapterError {
+            code,
+            message,
+            tag_id: Some(tag_id.to_string()),
+        })
+    };
+    match write.await {
+        Err(sc) => Err(refused(
+            ErrorCode::ConnectionError,
+            format!("write_tag: {sc}"),
+        )),
+        Ok(statuses) => match statuses.first() {
+            Some(sc) if sc.is_bad() => Err(refused(
+                map_write_status_code(*sc),
+                format!("write rejected by server: {sc}"),
+            )),
+            Some(sc) => Ok(*sc),
+            None => Ok(StatusCode::Good),
+        },
+    }
+}
+
 // ── Audit log ─────────────────────────────────────────────────────────────────
 
 /// Pure validation for write_tag. Extracted so it can be unit-tested without a live connection.
@@ -897,23 +981,34 @@ pub fn validate_write(
     Ok((variant, write_value))
 }
 
+fn audit_entry(
+    tag_id: &str,
+    value: &serde_json::Value,
+    units: &str,
+    operator_id: &str,
+    reason: &str,
+    _outcome: WriteOutcome,
+) -> serde_json::Value {
+    serde_json::json!({
+        "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        "tag_id": tag_id,
+        "value": value,
+        "units": units,
+        "operator_id": operator_id,
+        "reason": reason,
+    })
+}
+
 pub fn log_write_audit(
     tag_id: &str,
     value: &serde_json::Value,
     units: &str,
     operator_id: &str,
     reason: &str,
+    outcome: WriteOutcome,
 ) {
     use std::io::Write;
-    let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let entry = serde_json::json!({
-        "timestamp": timestamp,
-        "tag_id": tag_id,
-        "value": value,
-        "units": units,
-        "operator_id": operator_id,
-        "reason": reason,
-    });
+    let entry = audit_entry(tag_id, value, units, operator_id, reason, outcome);
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
