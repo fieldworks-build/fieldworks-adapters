@@ -1,6 +1,6 @@
 # Plan: Read a folder with more than 1000 tags, a page at a time
 
-Issue: #48 · Status: accepted · Accepted: 2026-12-26
+Issue: #48 · Status: done · Accepted: 2026-12-26
 
 ## Intent
 A caller can list every tag in a large OPC-UA folder over several `browse` calls. Today it gets the
@@ -65,4 +65,7 @@ first 1000 and `truncated: true`, with no way to reach the rest.
 - Conformance passes 16 of 16. `scripts/verify.sh` ends with `VERIFY OK`.
 
 ## Changes during build
-(none yet)
+- **Repeated links are kept, not removed.** 1.1.2 lists them, and removing them would have changed the
+  entries for a call without `offset`. Each keeps its place, so an offset always means the same thing.
+- A folder of exactly 1000 no longer says `truncated: true`. It is complete.
+- The 105 calls were run as 36 full passes over the 2500-tag folder, 108 calls.
