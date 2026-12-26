@@ -165,8 +165,17 @@ impl Status {
     }
 
     /// An error unless a write can be sent now. Nothing has been sent if so.
-    pub fn check_write(&self, _tag_id: &str) -> Result<(), AdapterError> {
-        Ok(())
+    pub fn check_write(&self, tag_id: &str) -> Result<(), AdapterError> {
+        let why = match self.state {
+            ConnState::Connected => return Ok(()),
+            ConnState::Connecting => "the connection dropped and is being retried".into(),
+            ConnState::Lost(code) => format!("connection lost ({code}), call connect again"),
+        };
+        Err(AdapterError {
+            code: ErrorCode::ConnectionError,
+            message: format!("write to '{tag_id}' refused, nothing was sent: {why}"),
+            tag_id: Some(tag_id.to_string()),
+        })
     }
 
     fn update(&mut self, event: &SessionPollResult) {
@@ -878,18 +887,30 @@ pub async fn record_write<T: Send + 'static>(
     write: impl Future<Output = Result<T, WriteError>> + Send + 'static,
     audit: impl FnOnce(WriteOutcome) + Send + 'static,
 ) -> Result<T, AdapterError> {
-    match write.await {
-        Ok(confirmed) => {
-            audit(WriteOutcome::Acknowledged);
-            Ok(confirmed)
+    // Its own task: a cancelled call drops this future, but the write is out.
+    let recorded = tokio::spawn(async move {
+        let result = write.await;
+        match &result {
+            Ok(_) => audit(WriteOutcome::Acknowledged),
+            Err(WriteError::Unknown { .. }) => audit(WriteOutcome::Unknown),
+            Err(WriteError::Refused(_)) => {}
         }
-        Err(WriteError::Refused(e)) => Err(e),
-        Err(WriteError::Unknown { code, cause }) => Err(AdapterError {
-            code,
-            message: cause,
-            tag_id: Some(tag_id.to_string()),
-        }),
-    }
+        result
+    });
+    let (code, cause) = match recorded.await {
+        Ok(Ok(confirmed)) => return Ok(confirmed),
+        Ok(Err(WriteError::Refused(e))) => return Err(e),
+        Ok(Err(WriteError::Unknown { code, cause })) => (code, cause),
+        Err(e) => (ErrorCode::ConnectionError, e.to_string()),
+    };
+    Err(AdapterError {
+        code,
+        message: format!(
+            "'{tag_id}' may or may not have been written: {cause}. \
+             Read the tag before writing again."
+        ),
+        tag_id: Some(tag_id.to_string()),
+    })
 }
 
 /// Waits up to `limit` for the server's answer to a write. `Ok` is its status
@@ -897,29 +918,56 @@ pub async fn record_write<T: Send + 'static>(
 pub async fn send_write(
     write: impl Future<Output = Result<Vec<StatusCode>, StatusCode>>,
     tag_id: &str,
-    _limit: Duration,
+    limit: Duration,
 ) -> Result<StatusCode, WriteError> {
-    let refused = |code, message| {
-        WriteError::Refused(AdapterError {
-            code,
-            message,
-            tag_id: Some(tag_id.to_string()),
-        })
+    let unknown = |code, cause| Err(WriteError::Unknown { code, cause });
+    let statuses = match tokio::time::timeout(limit, write).await {
+        Ok(Ok(statuses)) => statuses,
+        // async-opcua gives the same errors for a request it had sent and one
+        // it hadn't.
+        Ok(Err(sc)) => return unknown(no_answer_code(sc), format!("the request failed ({sc})")),
+        Err(_) => {
+            return unknown(
+                ErrorCode::Timeout,
+                format!("the server did not answer within {limit:?}"),
+            )
+        }
     };
-    match write.await {
-        Err(sc) => Err(refused(
+    match statuses.first() {
+        None => unknown(
             ErrorCode::ConnectionError,
-            format!("write_tag: {sc}"),
-        )),
-        Ok(statuses) => match statuses.first() {
-            Some(sc) if sc.is_bad() => Err(refused(
-                map_write_status_code(*sc),
-                format!("write rejected by server: {sc}"),
-            )),
-            Some(sc) => Ok(*sc),
-            None => Ok(StatusCode::Good),
-        },
+            "the server's answer had no result".into(),
+        ),
+        Some(sc) if !sc.is_bad() => Ok(*sc),
+        Some(sc) if is_device_silent(*sc) => unknown(
+            no_answer_code(*sc),
+            format!("the server got no answer from the device ({sc})"),
+        ),
+        Some(sc) => Err(WriteError::Refused(AdapterError {
+            code: map_write_status_code(*sc),
+            message: format!("write rejected by server: {sc}"),
+            tag_id: Some(tag_id.to_string()),
+        })),
     }
+}
+
+fn no_answer_code(sc: StatusCode) -> ErrorCode {
+    if sc == StatusCode::BadTimeout {
+        ErrorCode::Timeout
+    } else {
+        ErrorCode::ConnectionError
+    }
+}
+
+/// A write's status that means the server passed it on and heard nothing back.
+fn is_device_silent(sc: StatusCode) -> bool {
+    [
+        StatusCode::BadTimeout,
+        StatusCode::BadCommunicationError,
+        StatusCode::BadNoCommunication,
+        StatusCode::BadConnectionClosed,
+    ]
+    .contains(&sc)
 }
 
 // ── Audit log ─────────────────────────────────────────────────────────────────
@@ -987,7 +1035,7 @@ fn audit_entry(
     units: &str,
     operator_id: &str,
     reason: &str,
-    _outcome: WriteOutcome,
+    outcome: WriteOutcome,
 ) -> serde_json::Value {
     serde_json::json!({
         "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -996,6 +1044,7 @@ fn audit_entry(
         "units": units,
         "operator_id": operator_id,
         "reason": reason,
+        "outcome": outcome.as_str(),
     })
 }
 

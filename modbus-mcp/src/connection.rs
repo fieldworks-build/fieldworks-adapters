@@ -521,18 +521,30 @@ pub async fn record_write<T: Send + 'static>(
     write: impl Future<Output = Result<T, WriteError>> + Send + 'static,
     audit: impl FnOnce(WriteOutcome) + Send + 'static,
 ) -> Result<T, AdapterError> {
-    match write.await {
-        Ok(confirmed) => {
-            audit(WriteOutcome::Acknowledged);
-            Ok(confirmed)
+    // Its own task: a cancelled call drops this future, but the write is out.
+    let recorded = tokio::spawn(async move {
+        let result = write.await;
+        match &result {
+            Ok(_) => audit(WriteOutcome::Acknowledged),
+            Err(WriteError::Unknown { .. }) => audit(WriteOutcome::Unknown),
+            Err(WriteError::Refused(_)) => {}
         }
-        Err(WriteError::Refused(e)) => Err(e),
-        Err(WriteError::Unknown { code, cause }) => Err(AdapterError {
-            code,
-            message: cause,
-            tag_id: Some(tag_id.to_string()),
-        }),
-    }
+        result
+    });
+    let (code, cause) = match recorded.await {
+        Ok(Ok(confirmed)) => return Ok(confirmed),
+        Ok(Err(WriteError::Refused(e))) => return Err(e),
+        Ok(Err(WriteError::Unknown { code, cause })) => (code, cause),
+        Err(e) => (ErrorCode::ConnectionError, e.to_string()),
+    };
+    Err(AdapterError {
+        code,
+        message: format!(
+            "'{tag_id}' may or may not have been written: {cause}. \
+             Read the tag before writing again."
+        ),
+        tag_id: Some(tag_id.to_string()),
+    })
 }
 
 // ── Audit log (identical to mqtt-mcp) ─────────────────────────────────────────
@@ -543,7 +555,7 @@ fn audit_entry(
     units: &str,
     operator_id: &str,
     reason: &str,
-    _outcome: WriteOutcome,
+    outcome: WriteOutcome,
 ) -> serde_json::Value {
     serde_json::json!({
         "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -552,6 +564,7 @@ fn audit_entry(
         "units": units,
         "operator_id": operator_id,
         "reason": reason,
+        "outcome": outcome.as_str(),
     })
 }
 

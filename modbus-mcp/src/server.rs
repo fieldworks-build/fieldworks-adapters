@@ -246,17 +246,39 @@ async fn send_write(
             WriteRequest::Registers(r) => ctx.write_multiple_registers(address, r).await,
         }
     };
-    let result = timed(write, limit_ms, tag_id)
-        .await
-        .and_then(|answer| match answer {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(exception)) => Err(map_exception_code(exception, tag_id, true)),
-            Err(e) => Err(map_transport_error(&e, tag_id)),
-        });
-    result.map_err(|e| {
-        record_and_maybe_clear(&mut inner, &e);
-        WriteError::Refused(e)
+    let (error, unknown) = match timed(write, limit_ms, tag_id).await {
+        Ok(Ok(Ok(()))) => return Ok(()),
+        Ok(Ok(Err(exception))) => (
+            map_exception_code(exception, tag_id, true),
+            accepted_first(exception),
+        ),
+        Ok(Err(e)) => (map_transport_error(&e, tag_id), true),
+        Err(timeout) => {
+            // The late answer would be read as the next call's.
+            *inner = None;
+            (timeout, true)
+        }
+    };
+    record_and_maybe_clear(&mut inner, &error);
+    Err(if unknown {
+        WriteError::Unknown {
+            code: error.code,
+            cause: error.message.trim_end_matches('.').to_string(),
+        }
+    } else {
+        WriteError::Refused(error)
     })
+}
+
+/// An exception that comes after the write was accepted, so it doesn't say
+/// that nothing changed.
+fn accepted_first(exception: tokio_modbus::ExceptionCode) -> bool {
+    use tokio_modbus::ExceptionCode::*;
+    matches!(
+        exception,
+        // Failed while doing it, still working on it, no reply from the target.
+        ServerDeviceFailure | Acknowledge | GatewayTargetDevice
+    )
 }
 
 /// Read `parsed`'s tag from the device. Requires the connection mutex held by the caller.
@@ -728,7 +750,8 @@ impl ModbusMcpServer {
         description = "Write a value to a holding register or coil. Input registers and discrete inputs \
         are read-only in Modbus and always return TAG_NOT_WRITABLE. Gated by topology write_permissions — \
         any tag not explicitly listed returns TAG_NOT_WRITABLE. Requires operator_id and reason; both are \
-        logged to write_audit.jsonl.",
+        logged to write_audit.jsonl. Success means the device confirmed the write. If the error says the \
+        tag may or may not have been written, read the tag before writing again.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
