@@ -28,3 +28,15 @@ fn tool_annotations_declare_read_only_and_destructive() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_offset_needs_depth_one() {
+    let params = BrowseParams {
+        node_id: None,
+        depth: Some(2),
+        offset: Some(1000),
+    };
+    let result = OpcUaMcpServer::new().browse(Parameters(params)).await;
+    let error = &result.unwrap().structured_content.unwrap()["error"];
+    assert_eq!(error["code"], "INVALID_VALUE");
+}

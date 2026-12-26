@@ -75,12 +75,23 @@ Two are protocol-specific:
 | `connect` | Establish a connection to the server |
 | `disconnect` | Cleanly close the connection |
 | `discover_tags` | Return tagged metadata from topology.yaml or scan cache |
-| `browse` | Browse child nodes from a starting NodeId, configurable depth (default 1, max 5). Hard cap 1000 nodes; `truncated` is true if some may be missing |
+| `browse` | Browse child nodes from a starting NodeId, configurable depth (default 1, max 5). Hard cap 1000 nodes a call; `truncated` is true if some may be missing ([large folders](#folders-with-more-than-1000-tags)) |
 | `get_node_tree` | Recursive nested address space dump from a root NodeId (default depth 3, hard cap 1000 nodes; `truncated` is true if some may be missing). With `include_values`, each variable node also has the fields `read_tag` returns, or `error` if it can't be read. When siblings share a display name, all but the first also have their NodeId in the key |
 | `read_tag` | Read current value with VQT envelope. Carries `stale` when the server's status says whether the value is old |
 | `read_tag_history` | Fully implemented via OPC-UA HistoricalAccess; returns `HISTORY_UNAVAILABLE` if the server doesn't expose history for the node |
 | `write_tag` | Write a setpoint with operator attribution and audit log entry |
 | `get_server_info` | Server metadata, connection state, capability list |
+
+## Folders with more than 1000 tags
+
+`browse` returns up to 1000 of a node's children. If there are more, the result has a `next_offset`. Pass it as `offset` to get the next page, until a result has none:
+
+```json
+{ "node_id": "ns=2;s=Large" }
+{ "node_id": "ns=2;s=Large", "offset": 1000 }
+```
+
+`offset` only works with `depth` 1. Pages count from the start of the server's own list, so a tag added or removed between calls can be missed or repeated.
 
 ## Optional topology.yaml
 
@@ -142,7 +153,7 @@ When using `Sign` or `SignAndEncrypt`, the adapter auto-generates a self-signed 
 
 ## Testing
 
-70 pure-logic unit tests require no server:
+75 pure-logic unit tests require no server:
 
 ```bash
 cargo test -p opcua-mcp
