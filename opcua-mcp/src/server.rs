@@ -3,7 +3,7 @@
 use crate::connection::{
     browse_flat, browse_tree, data_value_to_vqt, establish_session, extract_history_data,
     load_topology, log_write_audit, make_history_read_details, make_history_value_id,
-    make_opc_write_value, map_write_status_code, now_iso, parse_node_id, read_current,
+    make_opc_write_value, now_iso, parse_node_id, read_current, record_write, send_write,
     topology_tag_to_descriptor, validate_write, ConnState, Established, OpcUaConnection,
 };
 use async_opcua::{
@@ -19,7 +19,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -56,6 +56,9 @@ fn opc_err(sc: StatusCode, tag_id: Option<&str>, ctx: &str) -> CallToolResult {
 fn opt_str<'a>(options: &'a Option<serde_json::Value>, key: &str) -> Option<&'a str> {
     options.as_ref()?.get(key)?.as_str()
 }
+
+/// How long to wait for the server to answer a write.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CAPABILITIES: &[&str] = &[
     "connect",
@@ -569,7 +572,7 @@ impl OpcUaMcpServer {
     // ── write_tag ─────────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Write a value to an OPC-UA Variable node. Gated by topology write_permissions. Requires operator_id and reason for audit trail.",
+        description = "Write a value to an OPC-UA Variable node. Gated by topology write_permissions. Requires operator_id and reason; both are logged to write_audit.jsonl. Success means the server confirmed the write. If the error says the tag may or may not have been written, read the tag before writing again.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -580,14 +583,14 @@ impl OpcUaMcpServer {
         &self,
         Parameters(p): Parameters<WriteTagParams>,
     ) -> Result<CallToolResult, McpError> {
-        let (session, perm) = {
+        let (session, status, perm) = {
             let guard = self.inner.lock().await;
-            match usable(&guard, Some(&p.tag_id)) {
-                Ok(c) => {
+            match guard.as_ref() {
+                Some(c) => {
                     let perm = c.topology.write_permissions.get(&p.tag_id).cloned();
-                    (c.session.clone(), perm)
+                    (c.session.clone(), c.status.clone(), perm)
                 }
-                Err(e) => return Ok(fw_error(e)),
+                None => return Ok(fw_error(no_connection(Some(&p.tag_id)))),
             }
         };
 
@@ -615,38 +618,28 @@ impl OpcUaMcpServer {
             Err(e) => return Ok(fw_error(e)),
         };
 
-        let status_codes = match session
-            .write(&[make_opc_write_value(node_id, variant)])
-            .await
-        {
-            Ok(v) => v,
-            Err(sc) => return Ok(opc_err(sc, Some(&p.tag_id), "write_tag")),
-        };
-
-        if let Some(sc) = status_codes.first() {
-            if sc.is_bad() {
-                return Ok(fw_error(AdapterError {
-                    code: map_write_status_code(*sc),
-                    message: format!("write rejected by server: {sc}"),
-                    tag_id: Some(p.tag_id),
-                }));
-            }
+        if let Err(e) = status.borrow().check_write(&p.tag_id) {
+            return Ok(fw_error(e));
         }
 
-        log_write_audit(&p.tag_id, &p.value, &p.units, &p.operator_id, &p.reason);
-
-        let quality = status_codes
-            .first()
-            .map(|sc| {
-                if sc.is_good() {
-                    Quality::Good
-                } else if sc.is_uncertain() {
-                    Quality::Uncertain
-                } else {
-                    Quality::Bad
-                }
-            })
-            .unwrap_or(Quality::Good);
+        let write = {
+            let tag_id = p.tag_id.clone();
+            async move {
+                let values = [make_opc_write_value(node_id, variant)];
+                send_write(session.write(&values), &tag_id, WRITE_TIMEOUT).await
+            }
+        };
+        // The audit log entry is mandatory per conformance requirements.
+        let audit = {
+            let (tag_id, value, units) = (p.tag_id.clone(), p.value, p.units.clone());
+            let (operator_id, reason) = (p.operator_id.clone(), p.reason);
+            move |outcome| log_write_audit(&tag_id, &value, &units, &operator_id, &reason, outcome)
+        };
+        let quality = match record_write(&p.tag_id, write, audit).await {
+            Ok(sc) if sc.is_uncertain() => Quality::Uncertain,
+            Ok(_) => Quality::Good,
+            Err(e) => return Ok(fw_error(e)),
+        };
 
         Ok(CallToolResult::structured(
             serde_json::to_value(WriteConfirmation {

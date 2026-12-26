@@ -103,6 +103,24 @@ write_permissions:
     units: "Hz"
 ```
 
+## Write audit log
+
+Every write that may have taken effect appends a JSON line to `write_audit.jsonl` in the working directory:
+
+```json
+{"timestamp":"2026-12-26T16:19:26.864Z","tag_id":"ns=2;s=Pump01.SpeedSetpoint","value":33.0,"units":"Hz","operator_id":"ops-team","reason":"demand response adjustment","outcome":"acknowledged"}
+```
+
+| What happened | `write_tag` returns | `outcome` in the log |
+|---|---|---|
+| The server confirmed it | the confirmation | `acknowledged` |
+| The server rejected it | the matching error | no entry |
+| The connection was already down | `CONNECTION_ERROR`, "nothing was sent" | no entry |
+| The request failed, or the server got no answer from the device | `CONNECTION_ERROR` or `TIMEOUT`, "may or may not have been written" | `unknown` |
+| No answer in 10 seconds | `TIMEOUT`, "may or may not have been written" | `unknown` |
+
+After an `unknown` outcome, read the tag before writing again. The adapter never resends a write. Entries without an `outcome` were written before this field existed, when only confirmed writes were logged.
+
 ## Local testing without hardware
 
 `sim/` ships a fixture OPC-UA server (asyncua-based):
@@ -124,7 +142,7 @@ When using `Sign` or `SignAndEncrypt`, the adapter auto-generates a self-signed 
 
 ## Testing
 
-58 pure-logic unit tests require no server:
+70 pure-logic unit tests require no server:
 
 ```bash
 cargo test -p opcua-mcp

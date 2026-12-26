@@ -14,7 +14,7 @@ finding with its pass.
   tools.
 - **Write safety**: `write_tag` refuses every write without a topology, refuses a tag
   not marked writable, refuses an out-of-range value with `INVALID_VALUE`, and appends
-  to `write_audit.jsonl` on every successful write.
+  to `write_audit.jsonl` on every successful write and every write whose outcome is unknown.
 - **Plan compliance**: the diff matches `docs/plans/gh-<n>-*.md` for the issue the PR
   closes: files, order, proof. Unplanned files changed, or "Proof" items not
   demonstrated, are Important.

@@ -2,8 +2,9 @@
 
 use crate::connection::{
     build_tag_tree, load_topology, log_write_audit, map_exception_code, map_transport_error,
-    parse_tag_id, register_count, registers_to_value, tag_units, topology_tag_to_descriptor,
-    validate_write, value_to_registers, ModbusConnection, ParsedTag,
+    parse_tag_id, record_write, register_count, registers_to_value, tag_units,
+    topology_tag_to_descriptor, validate_write, value_to_registers, ModbusConnection, ParsedTag,
+    WriteError,
 };
 use chrono::{SecondsFormat, Utc};
 use fieldworks_adapter_core::*;
@@ -15,7 +16,7 @@ use rmcp::{
 use serde_json::json;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use tokio::net::lookup_host;
+use tokio::{net::lookup_host, sync::OwnedMutexGuard};
 use tokio_modbus::client::{tcp, Client, Reader, Writer};
 use tokio_modbus::Slave;
 
@@ -150,12 +151,16 @@ fn fw_error(err: AdapterError) -> CallToolResult {
     CallToolResult::structured_error(json!({ "error": err }))
 }
 
-fn not_connected(tag_id: Option<&str>) -> CallToolResult {
-    fw_error(AdapterError {
+fn no_connection(tag_id: Option<&str>) -> AdapterError {
+    AdapterError {
         code: ErrorCode::ConnectionError,
         message: "Not connected to a Modbus device. Call connect first.".into(),
         tag_id: tag_id.map(str::to_string),
-    })
+    }
+}
+
+fn not_connected(tag_id: Option<&str>) -> CallToolResult {
+    fw_error(no_connection(tag_id))
 }
 
 fn now_iso() -> String {
@@ -213,16 +218,67 @@ fn map_read_result<T>(
     }
 }
 
-/// Same as map_read_result, but maps IllegalFunction to TAG_NOT_WRITABLE.
-fn map_write_result<T>(
-    result: Result<Result<T, tokio_modbus::ExceptionCode>, tokio_modbus::Error>,
+/// What to send for a write.
+enum WriteRequest {
+    Coil(bool),
+    Registers(Vec<u16>),
+}
+
+/// Sends a write and waits up to `limit_ms` for the device's answer. Holds the
+/// connection until then, and drops it if it can't be used again.
+async fn send_write(
+    mut inner: OwnedMutexGuard<Option<ModbusConnection>>,
+    address: u16,
+    request: WriteRequest,
+    limit_ms: u64,
     tag_id: &str,
-) -> Result<T, AdapterError> {
-    match result {
-        Ok(Ok(v)) => Ok(v),
-        Ok(Err(exc)) => Err(map_exception_code(exc, tag_id, true)),
-        Err(e) => Err(map_transport_error(&e, tag_id)),
-    }
+) -> Result<(), WriteError> {
+    let Some(conn) = inner.as_mut() else {
+        return Err(WriteError::Refused(no_connection(Some(tag_id))));
+    };
+    let ctx = &mut conn.ctx;
+    let write = async {
+        match &request {
+            WriteRequest::Coil(on) => ctx.write_single_coil(address, *on).await,
+            WriteRequest::Registers(r) if r.len() == 1 => {
+                ctx.write_single_register(address, r[0]).await
+            }
+            WriteRequest::Registers(r) => ctx.write_multiple_registers(address, r).await,
+        }
+    };
+    let (error, unknown) = match timed(write, limit_ms, tag_id).await {
+        Ok(Ok(Ok(()))) => return Ok(()),
+        Ok(Ok(Err(exception))) => (
+            map_exception_code(exception, tag_id, true),
+            accepted_first(exception),
+        ),
+        Ok(Err(e)) => (map_transport_error(&e, tag_id), true),
+        Err(timeout) => {
+            // The late answer would be read as the next call's.
+            *inner = None;
+            (timeout, true)
+        }
+    };
+    record_and_maybe_clear(&mut inner, &error);
+    Err(if unknown {
+        WriteError::Unknown {
+            code: error.code,
+            cause: error.message.trim_end_matches('.').to_string(),
+        }
+    } else {
+        WriteError::Refused(error)
+    })
+}
+
+/// An exception that comes after the write was accepted, so it doesn't say
+/// that nothing changed.
+fn accepted_first(exception: tokio_modbus::ExceptionCode) -> bool {
+    use tokio_modbus::ExceptionCode::*;
+    matches!(
+        exception,
+        // Failed while doing it, still working on it, no reply from the target.
+        ServerDeviceFailure | Acknowledge | GatewayTargetDevice
+    )
 }
 
 /// Read `parsed`'s tag from the device. Requires the connection mutex held by the caller.
@@ -694,7 +750,8 @@ impl ModbusMcpServer {
         description = "Write a value to a holding register or coil. Input registers and discrete inputs \
         are read-only in Modbus and always return TAG_NOT_WRITABLE. Gated by topology write_permissions — \
         any tag not explicitly listed returns TAG_NOT_WRITABLE. Requires operator_id and reason; both are \
-        logged to write_audit.jsonl.",
+        logged to write_audit.jsonl. Success means the device confirmed the write. If the error says the \
+        tag may or may not have been written, read the tag before writing again.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -727,8 +784,8 @@ impl ModbusMcpServer {
             }));
         }
 
-        let mut inner = self.inner.lock().await;
-        let conn = match inner.as_mut() {
+        let inner = self.inner.clone().lock_owned().await;
+        let conn = match inner.as_ref() {
             None => return Ok(not_connected(Some(&tag_id))),
             Some(c) => c,
         };
@@ -755,80 +812,54 @@ impl ModbusMcpServer {
         let ts = now_iso();
         let address = parsed.address();
 
-        let raw_result: Result<(), AdapterError> = match parsed {
-            ParsedTag::Coil { .. } => {
-                let b = match write_value {
-                    WriteValue::Bool(b) => b,
-                    WriteValue::Float(_) => {
-                        return Ok(fw_error(AdapterError {
-                            code: ErrorCode::InvalidValue,
-                            message: "coil writes require a boolean value.".into(),
-                            tag_id: Some(tag_id.clone()),
-                        }));
-                    }
-                };
-                timed(
-                    conn.ctx.write_single_coil(address, b),
-                    DEFAULT_TIMEOUT_MS,
-                    &tag_id,
-                )
-                .await
-                .and_then(|r| map_write_result(r, &tag_id))
-            }
+        let request = match parsed {
+            ParsedTag::Coil { .. } => match write_value {
+                WriteValue::Bool(b) => WriteRequest::Coil(b),
+                WriteValue::Float(_) => {
+                    return Ok(fw_error(AdapterError {
+                        code: ErrorCode::InvalidValue,
+                        message: "coil writes require a boolean value.".into(),
+                        tag_id: Some(tag_id.clone()),
+                    }));
+                }
+            },
             ParsedTag::Holding { data_type, .. } => {
                 let f = match write_value {
                     WriteValue::Float(f) => f,
-                    WriteValue::Bool(b) => {
-                        if b {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
+                    WriteValue::Bool(b) => f64::from(u8::from(b)),
                 };
-                let regs = match value_to_registers(&json!(f), data_type, &tag_id) {
-                    Ok(r) => r,
+                match value_to_registers(&json!(f), data_type, &tag_id) {
+                    Ok(r) => WriteRequest::Registers(r),
                     Err(e) => return Ok(fw_error(e)),
-                };
-                let raw = if regs.len() == 1 {
-                    timed(
-                        conn.ctx.write_single_register(address, regs[0]),
-                        DEFAULT_TIMEOUT_MS,
-                        &tag_id,
-                    )
-                    .await
-                } else {
-                    timed(
-                        conn.ctx.write_multiple_registers(address, &regs),
-                        DEFAULT_TIMEOUT_MS,
-                        &tag_id,
-                    )
-                    .await
-                };
-                raw.and_then(|r| map_write_result(r, &tag_id))
+                }
             }
             ParsedTag::Input { .. } | ParsedTag::Discrete { .. } => {
                 unreachable!("is_writable_type already rejected Input/Discrete")
             }
         };
 
-        match raw_result {
-            Ok(()) => {
-                log_write_audit(&tag_id, &value, &units, &operator_id, &reason);
-                Ok(CallToolResult::structured(json!({
-                    "tag_id": tag_id,
-                    "value_written": write_value,
-                    "quality": Quality::Good,
-                    "timestamp": ts,
-                    "units": units,
-                    "operator_id": operator_id,
-                })))
-            }
-            Err(e) => {
-                record_and_maybe_clear(&mut inner, &e);
-                Ok(fw_error(e))
-            }
+        let write = {
+            let tag_id = tag_id.clone();
+            async move { send_write(inner, address, request, DEFAULT_TIMEOUT_MS, &tag_id).await }
+        };
+        // The audit log entry is mandatory per conformance requirements.
+        let audit = {
+            let (tag_id, units) = (tag_id.clone(), units.clone());
+            let operator_id = operator_id.clone();
+            move |outcome| log_write_audit(&tag_id, &value, &units, &operator_id, &reason, outcome)
+        };
+        if let Err(e) = record_write(&tag_id, write, audit).await {
+            return Ok(fw_error(e));
         }
+
+        Ok(CallToolResult::structured(json!({
+            "tag_id": tag_id,
+            "value_written": write_value,
+            "quality": Quality::Good,
+            "timestamp": ts,
+            "units": units,
+            "operator_id": operator_id,
+        })))
     }
 
     // ── get_server_info ───────────────────────────────────────────────────────
