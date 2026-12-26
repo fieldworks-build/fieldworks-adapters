@@ -2,7 +2,7 @@ use chrono::{SecondsFormat, Utc};
 use fieldworks_adapter_core::*;
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::HashMap, time::Instant};
+use std::{collections::HashMap, future::Future, time::Instant};
 use tokio_modbus::Slave;
 
 // ── Topology config ───────────────────────────────────────────────────────────
@@ -486,7 +486,87 @@ pub fn validate_write(
     Ok(write_value)
 }
 
+// ── Writes ────────────────────────────────────────────────────────────────────
+
+/// How a write ended, for the audit log. A refused write has no entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The device confirmed it.
+    Acknowledged,
+    /// It was sent, and nothing says whether it took effect.
+    Unknown,
+}
+
+impl WriteOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Acknowledged => "acknowledged",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum WriteError {
+    /// The device said no, so nothing changed.
+    Refused(AdapterError),
+    /// The write may have taken effect.
+    Unknown { code: ErrorCode, cause: String },
+}
+
+/// Runs a write to its end. `audit` runs once for every write that may have
+/// taken effect, even if the caller is cancelled meanwhile.
+pub async fn record_write<T: Send + 'static>(
+    tag_id: &str,
+    write: impl Future<Output = Result<T, WriteError>> + Send + 'static,
+    audit: impl FnOnce(WriteOutcome) + Send + 'static,
+) -> Result<T, AdapterError> {
+    // Its own task: a cancelled call drops this future, but the write is out.
+    let recorded = tokio::spawn(async move {
+        let result = write.await;
+        match &result {
+            Ok(_) => audit(WriteOutcome::Acknowledged),
+            Err(WriteError::Unknown { .. }) => audit(WriteOutcome::Unknown),
+            Err(WriteError::Refused(_)) => {}
+        }
+        result
+    });
+    let (code, cause) = match recorded.await {
+        Ok(Ok(confirmed)) => return Ok(confirmed),
+        Ok(Err(WriteError::Refused(e))) => return Err(e),
+        Ok(Err(WriteError::Unknown { code, cause })) => (code, cause),
+        Err(e) => (ErrorCode::ConnectionError, e.to_string()),
+    };
+    Err(AdapterError {
+        code,
+        message: format!(
+            "'{tag_id}' may or may not have been written: {cause}. \
+             Read the tag before writing again."
+        ),
+        tag_id: Some(tag_id.to_string()),
+    })
+}
+
 // ── Audit log (identical to mqtt-mcp) ─────────────────────────────────────────
+
+fn audit_entry(
+    tag_id: &str,
+    value: &serde_json::Value,
+    units: &str,
+    operator_id: &str,
+    reason: &str,
+    outcome: WriteOutcome,
+) -> serde_json::Value {
+    serde_json::json!({
+        "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        "tag_id": tag_id,
+        "value": value,
+        "units": units,
+        "operator_id": operator_id,
+        "reason": reason,
+        "outcome": outcome.as_str(),
+    })
+}
 
 pub fn log_write_audit(
     tag_id: &str,
@@ -494,17 +574,10 @@ pub fn log_write_audit(
     units: &str,
     operator_id: &str,
     reason: &str,
+    outcome: WriteOutcome,
 ) {
     use std::io::Write;
-    let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let entry = json!({
-        "timestamp": timestamp,
-        "tag_id": tag_id,
-        "value": value,
-        "units": units,
-        "operator_id": operator_id,
-        "reason": reason,
-    });
+    let entry = audit_entry(tag_id, value, units, operator_id, reason, outcome);
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)

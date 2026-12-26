@@ -99,7 +99,7 @@ write_permissions:
 
 **Write audit log:**
 
-Every write that leaves the adapter appends a JSON line to `write_audit.jsonl` in the working directory. `outcome` is `unknown` if the broker never acknowledged it ([details](mqtt-mcp/README.md#write-audit-log)):
+In all three adapters, every write that may have taken effect appends a JSON line to `write_audit.jsonl` in the working directory. `outcome` is `unknown` if nothing confirmed it. Then read the tag before writing again ([details for MQTT](mqtt-mcp/README.md#write-audit-log), [for OPC-UA](opcua-mcp/README.md#write-audit-log)):
 
 ```json
 {"timestamp":"2026-06-09T17:50:00.000Z","tag_id":"factory/pump01/speed_setpoint","value":45.0,"units":"Hz","operator_id":"ops-team","reason":"demand response adjustment","outcome":"acknowledged"}
@@ -248,6 +248,8 @@ python modbus-mcp/sim/simulator.py --port 5502
 
 **No auto-reconnect** (tokio-modbus doesn't provide one) — a connection-level failure drops the held connection; call `connect` again. Every call is wrapped in a timeout since tokio-modbus has none natively.
 
+**Writes without an answer:** if the connection drops, 5 seconds pass, or the device answers with exception 0x04, 0x05 or 0x0B, the error says the tag may or may not have been written, and the audit log gets an `unknown` entry. A write that times out also drops the connection, so a late answer can't be taken for the next call's.
+
 ## fieldworks-adapter-core
 
 Shared library crate. Contains:
@@ -271,8 +273,8 @@ cargo test --workspace
 |-------|-------|----------------|
 | `fieldworks-adapter-core` | 10 | Quality/TagValue/ErrorCode/Vqt/WriteValue serialization — snake_case, SCREAMING_SNAKE_CASE, untagged |
 | `mqtt-mcp` | 56 | `parse_mqtt_payload` (JSON paths, bool aliases, raw numeric, string fallback), `str_to_quality`, `build_topic_tree`, `validate_write` (range, units, type checks), reconnects, write acknowledgement against a fake broker |
-| `opcua-mcp` | 32 | `parse_node_id`, `variant_to_tag_value` (all numeric arms, bool, string), `status_code_to_quality`, `data_value_to_vqt`, `validate_write`, `is_node_id_unknown`/`map_write_status_code` (status code regression tests) |
-| `modbus-mcp` | 45 | `parse_tag_id`, `registers_to_value`/`value_to_registers` (round trips incl. float32/int32 endianness), `map_exception_code`, `build_tag_tree`, `validate_write` |
+| `opcua-mcp` | 70 | `parse_node_id`, `variant_to_tag_value` (all numeric arms, bool, string), `status_code_to_quality`, `data_value_to_vqt`, `validate_write`, `is_node_id_unknown`/`map_write_status_code` (status code regression tests) |
+| `modbus-mcp` | 57 | `parse_tag_id`, `registers_to_value`/`value_to_registers` (round trips incl. float32/int32 endianness), `map_exception_code`, `build_tag_tree`, `validate_write` |
 
 **Integration tests** (connection-dependent) are gated by environment variables. Set `MQTT_TEST_HOST` or `OPCUA_TEST_HOST` to run them against a live broker:
 
@@ -305,7 +307,7 @@ An adapter is conformant when it:
 2. Returns VQT envelopes from all data reads
 3. Returns one of the seven `ErrorCode` values on failure (never raw protocol errors)
 4. Returns `HISTORY_UNAVAILABLE` from `read_tag_history` if the protocol or server does not support it
-5. Appends to `write_audit.jsonl` on every successful write
+5. Appends to `write_audit.jsonl` on every successful write, and on every write whose outcome is unknown
 6. Lists all supported tools in the `capabilities` field of `get_server_info`
 
 ## Related

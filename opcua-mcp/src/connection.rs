@@ -164,6 +164,20 @@ impl Status {
         }
     }
 
+    /// An error unless a write can be sent now. Nothing has been sent if so.
+    pub fn check_write(&self, tag_id: &str) -> Result<(), AdapterError> {
+        let why = match self.state {
+            ConnState::Connected => return Ok(()),
+            ConnState::Connecting => "the connection dropped and is being retried".into(),
+            ConnState::Lost(code) => format!("connection lost ({code}), call connect again"),
+        };
+        Err(AdapterError {
+            code: ErrorCode::ConnectionError,
+            message: format!("write to '{tag_id}' refused, nothing was sent: {why}"),
+            tag_id: Some(tag_id.to_string()),
+        })
+    }
+
     fn update(&mut self, event: &SessionPollResult) {
         match event {
             SessionPollResult::BeginConnect => self.state = ConnState::Connecting,
@@ -838,6 +852,124 @@ pub fn extract_history_data(obj: async_opcua::types::ExtensionObject) -> Vec<Dat
         .unwrap_or_default()
 }
 
+// ── Writes ────────────────────────────────────────────────────────────────────
+
+/// How a write ended, for the audit log. A refused write has no entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The server confirmed it.
+    Acknowledged,
+    /// It was sent, and nothing says whether it took effect.
+    Unknown,
+}
+
+impl WriteOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Acknowledged => "acknowledged",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum WriteError {
+    /// The server said no, so nothing changed.
+    Refused(AdapterError),
+    /// The write may have taken effect.
+    Unknown { code: ErrorCode, cause: String },
+}
+
+/// Runs a write to its end. `audit` runs once for every write that may have
+/// taken effect, even if the caller is cancelled meanwhile.
+pub async fn record_write<T: Send + 'static>(
+    tag_id: &str,
+    write: impl Future<Output = Result<T, WriteError>> + Send + 'static,
+    audit: impl FnOnce(WriteOutcome) + Send + 'static,
+) -> Result<T, AdapterError> {
+    // Its own task: a cancelled call drops this future, but the write is out.
+    let recorded = tokio::spawn(async move {
+        let result = write.await;
+        match &result {
+            Ok(_) => audit(WriteOutcome::Acknowledged),
+            Err(WriteError::Unknown { .. }) => audit(WriteOutcome::Unknown),
+            Err(WriteError::Refused(_)) => {}
+        }
+        result
+    });
+    let (code, cause) = match recorded.await {
+        Ok(Ok(confirmed)) => return Ok(confirmed),
+        Ok(Err(WriteError::Refused(e))) => return Err(e),
+        Ok(Err(WriteError::Unknown { code, cause })) => (code, cause),
+        Err(e) => (ErrorCode::ConnectionError, e.to_string()),
+    };
+    Err(AdapterError {
+        code,
+        message: format!(
+            "'{tag_id}' may or may not have been written: {cause}. \
+             Read the tag before writing again."
+        ),
+        tag_id: Some(tag_id.to_string()),
+    })
+}
+
+/// Waits up to `limit` for the server's answer to a write. `Ok` is its status
+/// for a write it confirmed.
+pub async fn send_write(
+    write: impl Future<Output = Result<Vec<StatusCode>, StatusCode>>,
+    tag_id: &str,
+    limit: Duration,
+) -> Result<StatusCode, WriteError> {
+    let unknown = |code, cause| Err(WriteError::Unknown { code, cause });
+    let statuses = match tokio::time::timeout(limit, write).await {
+        Ok(Ok(statuses)) => statuses,
+        // async-opcua gives the same errors for a request it had sent and one
+        // it hadn't.
+        Ok(Err(sc)) => return unknown(no_answer_code(sc), format!("the request failed ({sc})")),
+        Err(_) => {
+            return unknown(
+                ErrorCode::Timeout,
+                format!("the server did not answer within {limit:?}"),
+            )
+        }
+    };
+    match statuses.first() {
+        None => unknown(
+            ErrorCode::ConnectionError,
+            "the server's answer had no result".into(),
+        ),
+        Some(sc) if !sc.is_bad() => Ok(*sc),
+        Some(sc) if is_device_silent(*sc) => unknown(
+            no_answer_code(*sc),
+            format!("the server got no answer from the device ({sc})"),
+        ),
+        Some(sc) => Err(WriteError::Refused(AdapterError {
+            code: map_write_status_code(*sc),
+            message: format!("write rejected by server: {sc}"),
+            tag_id: Some(tag_id.to_string()),
+        })),
+    }
+}
+
+fn no_answer_code(sc: StatusCode) -> ErrorCode {
+    if sc == StatusCode::BadTimeout {
+        ErrorCode::Timeout
+    } else {
+        ErrorCode::ConnectionError
+    }
+}
+
+/// A write's status that means the server passed it on and heard nothing back.
+fn is_device_silent(sc: StatusCode) -> bool {
+    [
+        StatusCode::BadTimeout,
+        StatusCode::BadCommunicationError,
+        StatusCode::BadNoCommunication,
+        StatusCode::BadConnectionClosed,
+    ]
+    .contains(&sc)
+}
+
 // ── Audit log ─────────────────────────────────────────────────────────────────
 
 /// Pure validation for write_tag. Extracted so it can be unit-tested without a live connection.
@@ -897,23 +1029,35 @@ pub fn validate_write(
     Ok((variant, write_value))
 }
 
+fn audit_entry(
+    tag_id: &str,
+    value: &serde_json::Value,
+    units: &str,
+    operator_id: &str,
+    reason: &str,
+    outcome: WriteOutcome,
+) -> serde_json::Value {
+    serde_json::json!({
+        "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        "tag_id": tag_id,
+        "value": value,
+        "units": units,
+        "operator_id": operator_id,
+        "reason": reason,
+        "outcome": outcome.as_str(),
+    })
+}
+
 pub fn log_write_audit(
     tag_id: &str,
     value: &serde_json::Value,
     units: &str,
     operator_id: &str,
     reason: &str,
+    outcome: WriteOutcome,
 ) {
     use std::io::Write;
-    let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let entry = serde_json::json!({
-        "timestamp": timestamp,
-        "tag_id": tag_id,
-        "value": value,
-        "units": units,
-        "operator_id": operator_id,
-        "reason": reason,
-    });
+    let entry = audit_entry(tag_id, value, units, operator_id, reason, outcome);
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)

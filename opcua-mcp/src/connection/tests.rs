@@ -764,3 +764,187 @@ async fn closing_waits_for_a_server_that_answers() {
     close(disconnect, running, Duration::from_secs(5)).await;
     assert!(rx.try_recv().is_ok());
 }
+
+// ── Writes whose answer is lost (#34) ─────────────────────────────────────
+
+use std::sync::{Arc, Mutex};
+
+/// Runs `write` through record_write. Returns its result and audit entries.
+async fn recorded<T: Send + 'static>(
+    write: impl Future<Output = Result<T, WriteError>> + Send + 'static,
+) -> (Result<T, AdapterError>, Vec<WriteOutcome>) {
+    let audited = Arc::new(Mutex::new(Vec::new()));
+    let log = audited.clone();
+    let result = record_write("t", write, move |o| log.lock().unwrap().push(o)).await;
+    let entries = audited.lock().unwrap().clone();
+    (result, entries)
+}
+
+fn lost() -> WriteError {
+    WriteError::Unknown {
+        code: ErrorCode::Timeout,
+        cause: "no answer".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_write_is_logged_as_acknowledged() {
+    let (result, entries) = recorded(async { Ok(7) }).await;
+    assert_eq!(result.unwrap(), 7);
+    assert_eq!(entries, [WriteOutcome::Acknowledged]);
+}
+
+#[tokio::test]
+async fn a_refused_write_is_not_logged() {
+    let refusal = AdapterError {
+        code: ErrorCode::TagNotWritable,
+        message: "no".into(),
+        tag_id: None,
+    };
+    let (result, entries) = recorded(async { Err::<(), _>(WriteError::Refused(refusal)) }).await;
+    let err = result.unwrap_err();
+    assert_eq!(err.code, ErrorCode::TagNotWritable);
+    assert_eq!(err.message, "no");
+    assert!(entries.is_empty());
+}
+
+#[tokio::test]
+async fn a_write_without_an_answer_is_logged_as_unknown() {
+    let (result, entries) = recorded(async { Err::<(), _>(lost()) }).await;
+    let err = result.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Timeout);
+    assert_eq!(err.tag_id.as_deref(), Some("t"));
+    for part in [
+        "may or may not have been written",
+        "no answer",
+        "Read the tag",
+    ] {
+        assert!(err.message.contains(part), "{}", err.message);
+    }
+    assert_eq!(entries, [WriteOutcome::Unknown]);
+}
+
+#[tokio::test]
+async fn a_cancelled_write_is_still_logged() {
+    let audited = Arc::new(Mutex::new(Vec::new()));
+    let log = audited.clone();
+    let write = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        Err::<(), _>(lost())
+    };
+    let call = record_write("t", write, move |o| log.lock().unwrap().push(o));
+    let cancelled = tokio::time::timeout(std::time::Duration::from_millis(10), call).await;
+    assert!(cancelled.is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(*audited.lock().unwrap(), [WriteOutcome::Unknown]);
+}
+
+#[test]
+fn an_audit_entry_records_the_outcome() {
+    for (outcome, name) in [
+        (WriteOutcome::Acknowledged, "acknowledged"),
+        (WriteOutcome::Unknown, "unknown"),
+    ] {
+        let entry = audit_entry("t", &serde_json::json!(4.5), "Hz", "op", "why", outcome);
+        assert_eq!(entry["outcome"], name);
+        assert_eq!(entry["tag_id"], "t");
+        assert_eq!(entry["value"], 4.5);
+        assert_eq!(entry["units"], "Hz");
+        assert_eq!(entry["operator_id"], "op");
+        assert_eq!(entry["reason"], "why");
+        assert!(entry["timestamp"].is_string());
+    }
+}
+
+async fn answer(answer: Result<Vec<StatusCode>, StatusCode>) -> Result<StatusCode, WriteError> {
+    send_write(async { answer }, "t", Duration::from_secs(5)).await
+}
+
+#[tokio::test]
+async fn a_good_or_uncertain_status_confirms_a_write() {
+    for sc in [StatusCode::Good, StatusCode::Uncertain] {
+        assert_eq!(answer(Ok(vec![sc])).await.unwrap(), sc);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_request_leaves_a_write_unknown() {
+    for (sc, expected) in [
+        (StatusCode::BadConnectionClosed, ErrorCode::ConnectionError),
+        (
+            StatusCode::BadCommunicationError,
+            ErrorCode::ConnectionError,
+        ),
+        (StatusCode::BadTimeout, ErrorCode::Timeout),
+    ] {
+        match answer(Err(sc)).await {
+            Err(WriteError::Unknown { code, .. }) => assert_eq!(code, expected, "{sc}"),
+            other => panic!("{sc}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_without_a_status_confirms_nothing() {
+    assert!(matches!(
+        answer(Ok(vec![])).await,
+        Err(WriteError::Unknown { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_rejected_write_is_refused() {
+    for (sc, expected) in [
+        (StatusCode::BadNotWritable, ErrorCode::TagNotWritable),
+        (StatusCode::BadNodeIdUnknown, ErrorCode::TagNotFound),
+        (StatusCode::BadUserAccessDenied, ErrorCode::ConnectionError),
+    ] {
+        match answer(Ok(vec![sc])).await {
+            Err(WriteError::Refused(e)) => assert_eq!(e.code, expected, "{sc}"),
+            other => panic!("{sc}: {other:?}"),
+        }
+    }
+}
+
+// The server passed the write on and got no reply from the device.
+#[tokio::test]
+async fn a_status_about_a_silent_device_leaves_a_write_unknown() {
+    for sc in [
+        StatusCode::BadTimeout,
+        StatusCode::BadCommunicationError,
+        StatusCode::BadNoCommunication,
+        StatusCode::BadConnectionClosed,
+    ] {
+        let result = answer(Ok(vec![sc])).await;
+        assert!(matches!(result, Err(WriteError::Unknown { .. })), "{sc}");
+    }
+}
+
+#[tokio::test]
+async fn a_silent_server_leaves_a_write_unknown() {
+    let write = send_write(std::future::pending(), "t", Duration::from_millis(20));
+    match tokio::time::timeout(Duration::from_secs(1), write).await {
+        Ok(Err(WriteError::Unknown { code, .. })) => assert_eq!(code, ErrorCode::Timeout),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_write_is_only_sent_while_connected() {
+    assert!(status_after(connected())
+        .await
+        .check_write("ns=2;s=A")
+        .is_ok());
+
+    let mut retrying = connected();
+    retrying.extend(dropped());
+    for status in [
+        status_after(retrying).await,
+        status_at_end(failed_retry()).await,
+    ] {
+        let err = status.check_write("ns=2;s=A").unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConnectionError);
+        assert_eq!(err.tag_id.as_deref(), Some("ns=2;s=A"));
+        assert!(err.message.contains("nothing was sent"), "{}", err.message);
+    }
+}

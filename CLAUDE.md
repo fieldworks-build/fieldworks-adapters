@@ -54,8 +54,8 @@ CI runs the unit job (what `scripts/verify.sh` runs) and the conformance job on 
 |---|---|
 | `fieldworks-adapter-core` | Complete — shared types, VQT envelope, `FieldworksAdapter` trait |
 | `mqtt-mcp` | Complete — MQTT v3.1.1/v5.0, 60 unit tests |
-| `opcua-mcp` | Complete — OPC-UA via async-opcua 0.18, 58 unit tests. `sim/` has a fixture asyncua server for local/CI testing |
-| `modbus-mcp` | Complete — Modbus TCP via tokio-modbus 0.17, 47 unit tests. `sim/` has a fixture pymodbus simulator for local/CI testing |
+| `opcua-mcp` | Complete — OPC-UA via async-opcua 0.18, 70 unit tests. `sim/` has a fixture asyncua server for local/CI testing |
+| `modbus-mcp` | Complete — Modbus TCP via tokio-modbus 0.17, 57 unit tests. `sim/` has a fixture pymodbus simulator for local/CI testing |
 | `dnp3-mcp` | Stub — deferred, no viable OSS Rust DNP3 crate exists (see fieldworks-adapters#6) |
 | `ethernetip-mcp` | Stub |
 | `aveva-mcp` | Stub |
@@ -108,7 +108,7 @@ An adapter is conformant when it:
 2. Returns VQT envelopes from all data reads
 3. Returns one of the seven `ErrorCode` values on failure
 4. Returns `HISTORY_UNAVAILABLE` from `read_tag_history` if protocol doesn't support it
-5. Appends to `write_audit.jsonl` on every successful write (mqtt-mcp also logs a write whose outcome is unknown)
+5. Appends to `write_audit.jsonl` on every successful write and on every write whose outcome is unknown
 6. Lists supported tools in `capabilities` field of `get_server_info`
 
 ## topology.yaml (optional, per adapter)
@@ -148,7 +148,7 @@ Pattern from existing stubs (`modbus-mcp`, `dnp3-mcp`, etc.):
 - **Nine tools, not more**: the tool surface is fixed by the conformance spec. Protocol-specific tools fill the two reserved slots; anything else is out of spec.
 - **VQT everywhere**: every data read returns a VQT. No raw value returns, no protocol-specific response shapes.
 - **Error code mapping**: raw protocol errors (MQTT disconnect, OPC-UA status codes) are always mapped to the seven framework error codes before returning. Callers never see protocol internals.
-- **Write audit log is mandatory**: `write_audit.jsonl` append on every successful write is part of conformance, not optional.
+- **Write audit log is mandatory**: `write_audit.jsonl` append on every successful write, and on every write whose outcome is unknown, is part of conformance, not optional.
 - **No waterworks imports**: this crate is plant-agnostic. Any waterworks-specific behavior lives in waterworks-ai, not here.
 - **Stubs must compile**: implement `FieldworksAdapter` returning stubs rather than leaving `todo!()` panics that break the workspace build.
 
