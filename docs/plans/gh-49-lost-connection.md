@@ -1,6 +1,6 @@
 # Plan: Report a lost OPC-UA connection, and let `connect` recover from it
 
-Issue: #49 · Status: accepted · Accepted: 2026-12-26
+Issue: #49 · Status: done · Accepted: 2026-12-26
 
 ## Intent
 When the server goes away, `get_server_info` says so and why, and `connect` makes a new
@@ -83,4 +83,8 @@ none required. A conformance check would need the suite to cut a connection, whi
 - Conformance passes 16 of 16. `scripts/verify.sh` ends with `VERIFY OK`.
 
 ## Changes during build
-(none yet)
+- `futures-util` is now a direct dependency, for reading the event stream. It was already in the lock
+  file through async-opcua.
+- `connect` can take up to 2 s longer than `timeout_ms`, the limit for closing an old session on a frozen
+  server. Measured: 5.0 s with `timeout_ms: 3000`.
+- `discover_tags` still works after a loss. It only reads topology.yaml.
