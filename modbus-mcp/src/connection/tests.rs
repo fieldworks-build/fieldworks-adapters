@@ -390,3 +390,94 @@ fn load_topology_returns_default_when_no_file() {
     let config = load_topology();
     let _ = config.tags.len();
 }
+
+// ── Writes whose answer is lost (#34) ─────────────────────────────────────
+
+use std::sync::{Arc, Mutex};
+
+/// Runs `write` through record_write. Returns its result and audit entries.
+async fn recorded<T: Send + 'static>(
+    write: impl Future<Output = Result<T, WriteError>> + Send + 'static,
+) -> (Result<T, AdapterError>, Vec<WriteOutcome>) {
+    let audited = Arc::new(Mutex::new(Vec::new()));
+    let log = audited.clone();
+    let result = record_write("t", write, move |o| log.lock().unwrap().push(o)).await;
+    let entries = audited.lock().unwrap().clone();
+    (result, entries)
+}
+
+fn lost() -> WriteError {
+    WriteError::Unknown {
+        code: ErrorCode::Timeout,
+        cause: "no answer".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_write_is_logged_as_acknowledged() {
+    let (result, entries) = recorded(async { Ok(7) }).await;
+    assert_eq!(result.unwrap(), 7);
+    assert_eq!(entries, [WriteOutcome::Acknowledged]);
+}
+
+#[tokio::test]
+async fn a_refused_write_is_not_logged() {
+    let refusal = AdapterError {
+        code: ErrorCode::TagNotWritable,
+        message: "no".into(),
+        tag_id: None,
+    };
+    let (result, entries) = recorded(async { Err::<(), _>(WriteError::Refused(refusal)) }).await;
+    let err = result.unwrap_err();
+    assert_eq!(err.code, ErrorCode::TagNotWritable);
+    assert_eq!(err.message, "no");
+    assert!(entries.is_empty());
+}
+
+#[tokio::test]
+async fn a_write_without_an_answer_is_logged_as_unknown() {
+    let (result, entries) = recorded(async { Err::<(), _>(lost()) }).await;
+    let err = result.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Timeout);
+    assert_eq!(err.tag_id.as_deref(), Some("t"));
+    for part in [
+        "may or may not have been written",
+        "no answer",
+        "Read the tag",
+    ] {
+        assert!(err.message.contains(part), "{}", err.message);
+    }
+    assert_eq!(entries, [WriteOutcome::Unknown]);
+}
+
+#[tokio::test]
+async fn a_cancelled_write_is_still_logged() {
+    let audited = Arc::new(Mutex::new(Vec::new()));
+    let log = audited.clone();
+    let write = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        Err::<(), _>(lost())
+    };
+    let call = record_write("t", write, move |o| log.lock().unwrap().push(o));
+    let cancelled = tokio::time::timeout(std::time::Duration::from_millis(10), call).await;
+    assert!(cancelled.is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(*audited.lock().unwrap(), [WriteOutcome::Unknown]);
+}
+
+#[test]
+fn an_audit_entry_records_the_outcome() {
+    for (outcome, name) in [
+        (WriteOutcome::Acknowledged, "acknowledged"),
+        (WriteOutcome::Unknown, "unknown"),
+    ] {
+        let entry = audit_entry("t", &serde_json::json!(4.5), "Hz", "op", "why", outcome);
+        assert_eq!(entry["outcome"], name);
+        assert_eq!(entry["tag_id"], "t");
+        assert_eq!(entry["value"], 4.5);
+        assert_eq!(entry["units"], "Hz");
+        assert_eq!(entry["operator_id"], "op");
+        assert_eq!(entry["reason"], "why");
+        assert!(entry["timestamp"].is_string());
+    }
+}
