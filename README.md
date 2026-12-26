@@ -273,7 +273,7 @@ cargo test --workspace
 |-------|-------|----------------|
 | `fieldworks-adapter-core` | 10 | Quality/TagValue/ErrorCode/Vqt/WriteValue serialization — snake_case, SCREAMING_SNAKE_CASE, untagged |
 | `mqtt-mcp` | 56 | `parse_mqtt_payload` (JSON paths, bool aliases, raw numeric, string fallback), `str_to_quality`, `build_topic_tree`, `validate_write` (range, units, type checks), reconnects, write acknowledgement against a fake broker |
-| `opcua-mcp` | 70 | `parse_node_id`, `variant_to_tag_value` (all numeric arms, bool, string), `status_code_to_quality`, `data_value_to_vqt`, `validate_write`, `is_node_id_unknown`/`map_write_status_code` (status code regression tests) |
+| `opcua-mcp` | 75 | `parse_node_id`, `variant_to_tag_value` (all numeric arms, bool, string), `status_code_to_quality`, `data_value_to_vqt`, `validate_write`, `is_node_id_unknown`/`map_write_status_code` (status code regression tests) |
 | `modbus-mcp` | 57 | `parse_tag_id`, `registers_to_value`/`value_to_registers` (round trips incl. float32/int32 endianness), `map_exception_code`, `build_tag_tree`, `validate_write` |
 
 **Integration tests** (connection-dependent) are gated by environment variables. Set `MQTT_TEST_HOST` or `OPCUA_TEST_HOST` to run them against a live broker:

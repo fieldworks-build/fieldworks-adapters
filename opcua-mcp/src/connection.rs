@@ -455,6 +455,7 @@ const MAX_NODES: usize = 1000;
 /// The most children to ask for in one request. The server may send fewer.
 const PAGE_SIZE: u32 = 500;
 
+#[derive(Debug)]
 pub struct BrowseEntry {
     pub node_id: String,
     pub browse_name: String,
@@ -462,6 +463,18 @@ pub struct BrowseEntry {
     pub node_class: String,
     /// Why some or all of its children couldn't be read.
     pub children_error: Option<AdapterError>,
+}
+
+impl From<ReferenceDescription> for BrowseEntry {
+    fn from(rr: ReferenceDescription) -> Self {
+        Self {
+            node_id: rr.node_id.node_id.to_string(),
+            browse_name: rr.browse_name.name.to_string(),
+            display_name: rr.display_name.text.to_string(),
+            node_class: format!("{:?}", rr.node_class),
+            children_error: None,
+        }
+    }
 }
 
 /// One node's references.
@@ -579,6 +592,31 @@ where
     })
 }
 
+/// Up to MAX_NODES of a node's children, after the first `offset`. Also returns
+/// the offset of the next page, if there is one.
+pub async fn browse_page(
+    session: &Session,
+    node: NodeId,
+    offset: usize,
+) -> Result<(Vec<BrowseEntry>, Option<usize>), AdapterError> {
+    let limit = offset.saturating_add(MAX_NODES);
+    page_of(browse_children(session, node, limit).await?, offset)
+}
+
+/// The part of `children` from `offset` on. The server can't be asked to start
+/// there, so they were all read again.
+pub fn page_of(
+    children: Children,
+    offset: usize,
+) -> Result<(Vec<BrowseEntry>, Option<usize>), AdapterError> {
+    if let Some(e) = children.error {
+        return Err(e);
+    }
+    let next = children.cut.then_some(children.references.len());
+    let entries = children.references.into_iter().skip(offset);
+    Ok((entries.map(BrowseEntry::from).collect(), next))
+}
+
 /// Iterative breadth-first browse, up to MAX_NODES. Also returns whether it
 /// may have left nodes out.
 pub async fn browse_flat(
@@ -608,13 +646,7 @@ pub async fn browse_flat(
             if depth + 1 < max_depth {
                 queue.push((rr.node_id.node_id.clone(), depth + 1, Some(results.len())));
             }
-            results.push(BrowseEntry {
-                node_id: rr.node_id.node_id.to_string(),
-                browse_name: rr.browse_name.name.to_string(),
-                display_name: rr.display_name.text.to_string(),
-                node_class: format!("{:?}", rr.node_class),
-                children_error: None,
-            });
+            results.push(rr.into());
         }
     }
 

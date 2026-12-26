@@ -1,10 +1,11 @@
 #![allow(dead_code)]
 
 use crate::connection::{
-    browse_flat, browse_tree, data_value_to_vqt, establish_session, extract_history_data,
-    load_topology, log_write_audit, make_history_read_details, make_history_value_id,
-    make_opc_write_value, now_iso, parse_node_id, read_current, record_write, send_write,
-    topology_tag_to_descriptor, validate_write, ConnState, Established, OpcUaConnection,
+    browse_flat, browse_page, browse_tree, data_value_to_vqt, establish_session,
+    extract_history_data, load_topology, log_write_audit, make_history_read_details,
+    make_history_value_id, make_opc_write_value, now_iso, parse_node_id, read_current,
+    record_write, send_write, topology_tag_to_descriptor, validate_write, ConnState, Established,
+    OpcUaConnection,
 };
 use async_opcua::{
     client::IdentityToken,
@@ -111,6 +112,10 @@ struct BrowseParams {
     node_id: Option<String>,
     #[schemars(description = "How many levels deep to recurse. Default 1, max 5.")]
     depth: Option<u32>,
+    #[schemars(
+        description = "How many of the node's children to skip. To read a folder with more than 1000, pass the last result's next_offset until there is none. Only with depth 1. Default 0."
+    )]
+    offset: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -331,13 +336,23 @@ impl OpcUaMcpServer {
     // ── browse ────────────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Browse the OPC-UA address space from a starting node. Returns child nodes with their NodeId, browse name, display name, and node class. Hard cap: 1000 nodes; truncated is true if the result may be incomplete. A node has children_error if its own children couldn't be read. Use discover_tags for tag metadata.",
+        description = "Browse the OPC-UA address space from a starting node. Returns child nodes with their NodeId, browse name, display name, and node class. Hard cap: 1000 nodes a call; truncated is true if the result may be incomplete. If a folder has more children, next_offset says where the next page starts: pass it as offset. A tag added or removed between pages can be missed or repeated. A node has children_error if its own children couldn't be read. Use discover_tags for tag metadata.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn browse(
         &self,
         Parameters(p): Parameters<BrowseParams>,
     ) -> Result<CallToolResult, McpError> {
+        let depth = p.depth.unwrap_or(1).clamp(1, 5);
+        let offset = p.offset.unwrap_or(0);
+        if offset > 0 && depth > 1 {
+            return Ok(fw_error(AdapterError {
+                code: ErrorCode::InvalidValue,
+                message: "offset only works with depth 1".into(),
+                tag_id: p.node_id,
+            }));
+        }
+
         let session = {
             let guard = self.inner.lock().await;
             match usable(&guard, None) {
@@ -353,10 +368,18 @@ impl OpcUaMcpServer {
             },
             None => NodeId::objects_folder_id(),
         };
-        let depth = p.depth.unwrap_or(1).min(5);
 
-        let (entries, truncated) = match browse_flat(&session, start, depth).await {
-            Ok(e) => e,
+        let browsed = if depth == 1 {
+            browse_page(&session, start, offset)
+                .await
+                .map(|(entries, next)| (entries, next.is_some(), next))
+        } else {
+            browse_flat(&session, start, depth)
+                .await
+                .map(|(entries, truncated)| (entries, truncated, None))
+        };
+        let (entries, truncated, next_offset) = match browsed {
+            Ok(b) => b,
             Err(e) => return Ok(fw_error(e)),
         };
 
@@ -376,16 +399,17 @@ impl OpcUaMcpServer {
             })
             .collect();
 
-        Ok(CallToolResult::structured(json!({
-            "entries": result,
-            "truncated": truncated,
-        })))
+        let mut result = json!({ "entries": result, "truncated": truncated });
+        if let Some(next) = next_offset {
+            result["next_offset"] = json!(next);
+        }
+        Ok(CallToolResult::structured(result))
     }
 
     // ── get_node_tree ─────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Return a nested view of the OPC-UA address space. Intentionally slow — use only for topology onboarding. Hard cap: 1000 nodes; truncated is true if the tree may be incomplete, so start lower with root_node. A node has children_error if its own children couldn't be read. Use browse for incremental exploration. Keys are display names; when siblings share one, all but the first also have their NodeId in the key, e.g. 'Pump (ns=2;s=P2)'.",
+        description = "Return a nested view of the OPC-UA address space. Intentionally slow — use only for topology onboarding. Hard cap: 1000 nodes; truncated is true if the tree may be incomplete, so start lower with root_node, or use browse with offset for a folder with more than 1000 children. A node has children_error if its own children couldn't be read. Use browse for incremental exploration. Keys are display names; when siblings share one, all but the first also have their NodeId in the key, e.g. 'Pump (ns=2;s=P2)'.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn get_node_tree(
