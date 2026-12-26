@@ -41,6 +41,21 @@ Or with security:
 }
 ```
 
+`connect` gives up after `timeout_ms` (default 10000).
+
+### Connection state
+
+`get_server_info` reports `connection_state`:
+
+| State | Meaning |
+|-------|---------|
+| `connected` | Ready |
+| `connecting` | The connection dropped, and the adapter is trying once more |
+| `error: <status>` | That failed. Every read, browse and write returns `CONNECTION_ERROR` until you call `connect` again |
+| `disconnected` | `connect` hasn't been called, or `disconnect` was |
+
+`last_error` keeps the latest failure, even after the connection recovers. A server that freezes without closing the connection still shows as `connected`.
+
 ## Tag IDs are OPC-UA NodeId strings
 
 ```
@@ -109,7 +124,7 @@ When using `Sign` or `SignAndEncrypt`, the adapter auto-generates a self-signed 
 
 ## Testing
 
-32 pure-logic unit tests require no server:
+58 pure-logic unit tests require no server:
 
 ```bash
 cargo test -p opcua-mcp

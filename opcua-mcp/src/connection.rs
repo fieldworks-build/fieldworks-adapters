@@ -1,5 +1,5 @@
 use async_opcua::{
-    client::{ClientBuilder, HistoryReadAction, IdentityToken, Session},
+    client::{ClientBuilder, HistoryReadAction, IdentityToken, Session, SessionPollResult},
     types::{
         AttributeId, BrowseDescription, BrowseDirection, BrowseResult, ByteString, DataValue,
         DateTime, EndpointDescription, HistoryData, HistoryReadValueId, MessageSecurityMode,
@@ -10,14 +10,15 @@ use async_opcua::{
 };
 use chrono::{SecondsFormat, Utc};
 use fieldworks_adapter_core::*;
+use futures_util::{Stream, TryStreamExt};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 
 // ── Topology config ───────────────────────────────────────────────────────────
 // Same schema as mqtt-mcp; tag_id values are OPC-UA NodeId strings (ns=N;s=...).
@@ -94,10 +95,14 @@ pub fn load_topology() -> TopologyConfig {
 
 // ── Active connection ─────────────────────────────────────────────────────────
 
+/// How long to wait for a server to confirm that a session is closed.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[allow(dead_code)]
 pub struct OpcUaConnection {
     pub session: Arc<Session>,
-    pub handle: JoinHandle<StatusCode>,
+    pub event_loop: JoinHandle<()>,
+    pub status: watch::Receiver<Status>,
     pub endpoint_url: String,
     pub server_name: String,
     pub protocol_version: String,
@@ -105,15 +110,151 @@ pub struct OpcUaConnection {
     pub topology: TopologyConfig,
 }
 
+impl OpcUaConnection {
+    pub async fn close(self) {
+        close(self.session.disconnect(), self.event_loop, CLOSE_TIMEOUT).await;
+    }
+}
+
+// ── Connection state ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnState {
+    /// Connecting, or trying once more after losing the connection.
+    Connecting,
+    Connected,
+    /// The event loop has ended, so only a new `connect` can help.
+    Lost(StatusCode),
+}
+
+/// The connection as async-opcua's event loop last described it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status {
+    pub state: ConnState,
+    /// Kept after a reconnect, so a short drop leaves a trace.
+    pub last_error: Option<String>,
+}
+
+impl Status {
+    pub fn new() -> Self {
+        Self {
+            state: ConnState::Connecting,
+            last_error: None,
+        }
+    }
+
+    /// `connection_state` as get_server_info reports it.
+    pub fn describe(&self) -> String {
+        match self.state {
+            ConnState::Connecting => "connecting".into(),
+            ConnState::Connected => "connected".into(),
+            ConnState::Lost(code) => format!("error: {code}"),
+        }
+    }
+
+    /// An error if the connection is lost for good.
+    pub fn check(&self, tag_id: Option<&str>) -> Result<(), AdapterError> {
+        match self.state {
+            ConnState::Lost(code) => Err(AdapterError {
+                code: ErrorCode::ConnectionError,
+                message: format!("connection lost ({code}): call connect again"),
+                tag_id: tag_id.map(String::from),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    fn update(&mut self, event: &SessionPollResult) {
+        match event {
+            SessionPollResult::BeginConnect => self.state = ConnState::Connecting,
+            SessionPollResult::Reconnected(_) => self.state = ConnState::Connected,
+            SessionPollResult::ConnectionLost(code) => {
+                self.state = ConnState::Connecting;
+                self.last_error = Some(format!("connection lost: {code}"));
+            }
+            SessionPollResult::ReconnectFailed(code) => self.connect_failed(*code),
+            _ => {}
+        }
+    }
+
+    fn connect_failed(&mut self, code: StatusCode) {
+        self.last_error = Some(format!("failed to connect: {code}"));
+    }
+}
+
+/// Runs the event loop to its end, keeping `status` current.
+pub async fn follow(
+    events: impl Stream<Item = Result<SessionPollResult, StatusCode>>,
+    status: watch::Sender<Status>,
+) {
+    tokio::pin!(events);
+    let code = loop {
+        match events.try_next().await {
+            Ok(Some(event)) => status.send_modify(|s| s.update(&event)),
+            // Closed on purpose.
+            Ok(None) => break StatusCode::BadConnectionClosed,
+            Err(code) => {
+                status.send_modify(|s| s.connect_failed(code));
+                break code;
+            }
+        }
+    };
+    status.send_modify(|s| s.state = ConnState::Lost(code));
+}
+
+/// Waits until the first connection is made. An `Err` if it can't be.
+pub async fn wait_until_connected(
+    status: &mut watch::Receiver<Status>,
+) -> Result<(), AdapterError> {
+    let failed = |code| AdapterError {
+        code: ErrorCode::ConnectionError,
+        message: format!("failed to connect to OPC-UA server: {code}"),
+        tag_id: None,
+    };
+    let state = status
+        .wait_for(|s| s.state != ConnState::Connecting)
+        .await
+        .map(|s| s.state.clone());
+    match state {
+        Ok(ConnState::Lost(code)) => Err(failed(code)),
+        Ok(_) => Ok(()),
+        // The event loop's task is gone.
+        Err(_) => Err(failed(StatusCode::BadConnectionClosed)),
+    }
+}
+
+/// Closes a session: `disconnect` asks the server to, for up to `limit`, then
+/// the event loop's task is stopped. async-opcua's disconnect never returns
+/// once the event loop has ended, so it isn't tried then.
+pub async fn close(disconnect: impl Future, event_loop: JoinHandle<()>, limit: Duration) {
+    if !event_loop.is_finished() {
+        let _ = tokio::time::timeout(limit, disconnect).await;
+    }
+    event_loop.abort();
+}
+
 // ── Session establishment ─────────────────────────────────────────────────────
 
+pub struct Established {
+    pub session: Arc<Session>,
+    pub event_loop: JoinHandle<()>,
+    pub status: watch::Receiver<Status>,
+}
+
+/// Opens a session and waits for it to connect, for up to `timeout_ms`.
 pub async fn establish_session(
     endpoint_url: &str,
     security_mode: MessageSecurityMode,
     security_policy: &str,
     identity: IdentityToken,
     timeout_ms: u32,
-) -> Result<(Arc<Session>, JoinHandle<StatusCode>), AdapterError> {
+) -> Result<Established, AdapterError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.into());
+    let timed_out = |_| AdapterError {
+        code: ErrorCode::Timeout,
+        message: format!("no OPC-UA session with {endpoint_url} after {timeout_ms} ms"),
+        tag_id: None,
+    };
     let trust_server_certs = security_mode == MessageSecurityMode::None;
 
     let mut client = ClientBuilder::new()
@@ -138,17 +279,31 @@ pub async fn establish_session(
     )
         .into();
 
-    let (session, event_loop) = client
-        .connect_to_matching_endpoint(endpoint, identity)
+    let connecting = client.connect_to_matching_endpoint(endpoint, identity);
+    let (session, events) = tokio::time::timeout_at(deadline, connecting)
         .await
+        .map_err(timed_out)?
         .map_err(|e| AdapterError {
             code: ErrorCode::ConnectionError,
             message: format!("failed to connect to OPC-UA server: {e}"),
             tag_id: None,
         })?;
 
-    let handle = event_loop.spawn();
-    Ok((session, handle))
+    let (tx, mut status) = watch::channel(Status::new());
+    let event_loop = tokio::spawn(follow(events.enter(), tx));
+    let connected = tokio::time::timeout_at(deadline, wait_until_connected(&mut status))
+        .await
+        .map_err(timed_out)
+        .and_then(|result| result);
+    if let Err(e) = connected {
+        event_loop.abort();
+        return Err(e);
+    }
+    Ok(Established {
+        session,
+        event_loop,
+        status,
+    })
 }
 
 // ── Type conversions ──────────────────────────────────────────────────────────

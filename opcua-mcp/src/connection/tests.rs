@@ -1,5 +1,6 @@
 use super::*;
-use async_opcua::types::UAString;
+use async_opcua::{client::SessionConnectMode, types::UAString};
+use futures_util::{stream, StreamExt};
 
 fn perm(min: Option<f64>, max: Option<f64>, units: Option<&str>) -> WritePermission {
     WritePermission {
@@ -587,4 +588,179 @@ fn validate_write_tag_id_in_error() {
     let p = perm(Some(0.0), Some(10.0), None);
     let err = validate_write(&p, &serde_json::json!(99.0), "", "ns=2;s=MyTag").unwrap_err();
     assert_eq!(err.tag_id.as_deref(), Some("ns=2;s=MyTag"));
+}
+
+// ── Connection state (#49) ────────────────────────────────────────────────
+
+type Event = Result<SessionPollResult, StatusCode>;
+
+fn connected() -> Vec<Event> {
+    vec![
+        Ok(SessionPollResult::BeginConnect),
+        Ok(SessionPollResult::Reconnected(
+            SessionConnectMode::NewSession(NodeId::null()),
+        )),
+    ]
+}
+
+fn dropped() -> Vec<Event> {
+    vec![
+        Ok(SessionPollResult::ConnectionLost(
+            StatusCode::BadConnectionClosed,
+        )),
+        Ok(SessionPollResult::BeginConnect),
+    ]
+}
+
+/// The status after `events`, with the event loop still running.
+async fn status_after(events: Vec<Event>) -> Status {
+    let (tx, rx) = watch::channel(Status::new());
+    let running = follow(stream::iter(events).chain(stream::pending()), tx);
+    let _ = tokio::time::timeout(Duration::from_millis(20), running).await;
+    let status = rx.borrow().clone();
+    status
+}
+
+/// The status after `events`, with the event loop ended by the last one.
+async fn status_at_end(events: Vec<Event>) -> Status {
+    let (tx, rx) = watch::channel(Status::new());
+    follow(stream::iter(events), tx).await;
+    let status = rx.borrow().clone();
+    status
+}
+
+fn failed_retry() -> Vec<Event> {
+    let mut events = connected();
+    events.extend(dropped());
+    events.push(Err(StatusCode::BadCommunicationError));
+    events
+}
+
+#[tokio::test]
+async fn status_is_connecting_until_the_first_connection() {
+    let status = status_after(vec![Ok(SessionPollResult::BeginConnect)]).await;
+    assert_eq!(status.state, ConnState::Connecting);
+    assert_eq!(status.describe(), "connecting");
+
+    let status = status_after(connected()).await;
+    assert_eq!(status.state, ConnState::Connected);
+    assert_eq!(status.describe(), "connected");
+    assert_eq!(status.last_error, None);
+}
+
+#[tokio::test]
+async fn status_is_connecting_while_a_drop_is_retried() {
+    let mut events = connected();
+    events.extend(dropped());
+    let status = status_after(events).await;
+    assert_eq!(status.state, ConnState::Connecting);
+    assert!(status.last_error.unwrap().contains("BadConnectionClosed"));
+}
+
+#[tokio::test]
+async fn a_healed_drop_is_connected_and_keeps_its_error() {
+    let mut events = connected();
+    events.extend(dropped());
+    events.extend(connected());
+    let status = status_after(events).await;
+    assert_eq!(status.state, ConnState::Connected);
+    assert!(status.check(None).is_ok());
+    assert!(status.last_error.unwrap().contains("BadConnectionClosed"));
+}
+
+#[tokio::test]
+async fn a_failed_retry_is_lost_and_says_to_connect_again() {
+    let status = status_at_end(failed_retry()).await;
+    assert_eq!(
+        status.state,
+        ConnState::Lost(StatusCode::BadCommunicationError)
+    );
+    assert_eq!(status.describe(), "error: BadCommunicationError");
+    assert!(status
+        .last_error
+        .as_ref()
+        .unwrap()
+        .contains("BadCommunicationError"));
+
+    let err = status.check(Some("ns=2;s=A")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ConnectionError);
+    assert_eq!(err.tag_id.as_deref(), Some("ns=2;s=A"));
+    assert!(
+        err.message.contains("call connect again"),
+        "{}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn tools_may_still_try_while_a_drop_is_retried() {
+    let mut events = connected();
+    events.extend(dropped());
+    assert!(status_after(events).await.check(None).is_ok());
+}
+
+#[tokio::test]
+async fn waiting_for_a_connection_that_fails_returns_the_error() {
+    let (tx, mut rx) = watch::channel(Status::new());
+    follow(
+        stream::iter(vec![
+            Ok(SessionPollResult::BeginConnect),
+            Err(StatusCode::BadUserAccessDenied),
+        ]),
+        tx,
+    )
+    .await;
+    let waited = tokio::time::timeout(Duration::from_secs(1), wait_until_connected(&mut rx)).await;
+    let err = waited.expect("never returned").unwrap_err();
+    assert_eq!(err.code, ErrorCode::ConnectionError);
+    assert!(
+        err.message.contains("BadUserAccessDenied"),
+        "{}",
+        err.message
+    );
+}
+
+// async-opcua's disconnect() never returns once its event loop has ended.
+#[tokio::test]
+async fn closing_a_lost_connection_does_not_wait() {
+    let ended = tokio::spawn(async {});
+    while !ended.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    let closing = close(std::future::pending::<()>(), ended, Duration::from_secs(60));
+    tokio::time::timeout(Duration::from_secs(1), closing)
+        .await
+        .expect("never returned");
+}
+
+#[tokio::test]
+async fn closing_gives_up_on_a_silent_server_and_stops_the_task() {
+    let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(async move {
+        let _held = held;
+        std::future::pending::<()>().await;
+    });
+    let closing = close(
+        std::future::pending::<()>(),
+        running,
+        Duration::from_millis(20),
+    );
+    tokio::time::timeout(Duration::from_secs(1), closing)
+        .await
+        .expect("never returned");
+    // The sender is dropped with the task.
+    let stopped = tokio::time::timeout(Duration::from_secs(1), dropped).await;
+    assert!(stopped.expect("task still running").is_err());
+}
+
+#[tokio::test]
+async fn closing_waits_for_a_server_that_answers() {
+    let running = tokio::spawn(std::future::pending::<()>());
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let disconnect = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(()).unwrap();
+    };
+    close(disconnect, running, Duration::from_secs(5)).await;
+    assert!(rx.try_recv().is_ok());
 }

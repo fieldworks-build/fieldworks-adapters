@@ -4,7 +4,7 @@ use crate::connection::{
     browse_flat, browse_tree, data_value_to_vqt, establish_session, extract_history_data,
     load_topology, log_write_audit, make_history_read_details, make_history_value_id,
     make_opc_write_value, map_write_status_code, now_iso, parse_node_id, read_current,
-    topology_tag_to_descriptor, validate_write, OpcUaConnection,
+    topology_tag_to_descriptor, validate_write, ConnState, Established, OpcUaConnection,
 };
 use async_opcua::{
     client::IdentityToken,
@@ -27,12 +27,22 @@ fn fw_error(err: AdapterError) -> CallToolResult {
     CallToolResult::structured_error(json!({ "error": err }))
 }
 
-fn not_connected(tag_id: Option<&str>) -> CallToolResult {
-    fw_error(AdapterError {
+fn no_connection(tag_id: Option<&str>) -> AdapterError {
+    AdapterError {
         code: ErrorCode::ConnectionError,
         message: "not connected — call connect first".into(),
         tag_id: tag_id.map(String::from),
-    })
+    }
+}
+
+/// The connection, or the error to return if there is none to use.
+fn usable<'a>(
+    connection: &'a Option<OpcUaConnection>,
+    tag_id: Option<&str>,
+) -> Result<&'a OpcUaConnection, AdapterError> {
+    let c = connection.as_ref().ok_or_else(|| no_connection(tag_id))?;
+    c.status.borrow().check(tag_id)?;
+    Ok(c)
 }
 
 fn opc_err(sc: StatusCode, tag_id: Option<&str>, ctx: &str) -> CallToolResult {
@@ -205,16 +215,17 @@ impl OpcUaMcpServer {
             None => IdentityToken::Anonymous,
         };
 
-        // Tear down any existing session.
-        {
-            let mut guard = self.inner.lock().await;
-            if let Some(old) = guard.take() {
-                let _ = old.session.disconnect().await;
-                old.handle.abort();
-            }
+        // Tear down any existing session. Not under the lock: every tool needs it.
+        let old = self.inner.lock().await.take();
+        if let Some(old) = old {
+            old.close().await;
         }
 
-        let (session, handle) = match establish_session(
+        let Established {
+            session,
+            event_loop,
+            status,
+        } = match establish_session(
             &endpoint_url,
             security_mode,
             &security_policy,
@@ -223,11 +234,9 @@ impl OpcUaMcpServer {
         )
         .await
         {
-            Ok(pair) => pair,
+            Ok(established) => established,
             Err(e) => return Ok(fw_error(e)),
         };
-
-        session.wait_for_connection().await;
 
         let topology = load_topology();
         let connected_at = std::time::Instant::now();
@@ -239,16 +248,20 @@ impl OpcUaMcpServer {
             timestamp: now_iso(),
         };
 
-        let mut guard = self.inner.lock().await;
-        *guard = Some(OpcUaConnection {
+        let replaced = self.inner.lock().await.replace(OpcUaConnection {
             session,
-            handle,
+            event_loop,
+            status,
             endpoint_url,
             server_name: resp.server_name.clone(),
             protocol_version: resp.protocol_version.clone(),
             connected_at,
             topology,
         });
+        // An overlapping connect got here first.
+        if let Some(replaced) = replaced {
+            replaced.close().await;
+        }
 
         Ok(CallToolResult::structured(
             serde_json::to_value(resp).unwrap(),
@@ -272,8 +285,7 @@ impl OpcUaMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let conn = self.inner.lock().await.take();
         if let Some(c) = conn {
-            let _ = c.session.disconnect().await;
-            c.handle.abort();
+            c.close().await;
         }
         Ok(CallToolResult::structured(
             serde_json::to_value(DisconnectResponse {
@@ -296,7 +308,7 @@ impl OpcUaMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let guard = self.inner.lock().await;
         if guard.is_none() {
-            return Ok(not_connected(None));
+            return Ok(fw_error(no_connection(None)));
         }
         let topology = &guard.as_ref().unwrap().topology;
 
@@ -325,9 +337,9 @@ impl OpcUaMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let session = {
             let guard = self.inner.lock().await;
-            match guard.as_ref() {
-                Some(c) => c.session.clone(),
-                None => return Ok(not_connected(None)),
+            match usable(&guard, None) {
+                Ok(c) => c.session.clone(),
+                Err(e) => return Ok(fw_error(e)),
             }
         };
 
@@ -380,12 +392,12 @@ impl OpcUaMcpServer {
         let include_values = p.include_values.unwrap_or(false);
         let (session, units) = {
             let guard = self.inner.lock().await;
-            match guard.as_ref() {
-                Some(c) => {
+            match usable(&guard, None) {
+                Ok(c) => {
                     let units = include_values.then(|| c.topology.units_by_tag());
                     (c.session.clone(), units)
                 }
-                None => return Ok(not_connected(None)),
+                Err(e) => return Ok(fw_error(e)),
             }
         };
 
@@ -420,8 +432,8 @@ impl OpcUaMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let (session, units) = {
             let guard = self.inner.lock().await;
-            match guard.as_ref() {
-                Some(c) => {
+            match usable(&guard, Some(&p.tag_id)) {
+                Ok(c) => {
                     let units = c
                         .topology
                         .tags
@@ -431,7 +443,7 @@ impl OpcUaMcpServer {
                         .unwrap_or_default();
                     (c.session.clone(), units)
                 }
-                None => return Ok(not_connected(Some(&p.tag_id))),
+                Err(e) => return Ok(fw_error(e)),
             }
         };
 
@@ -460,8 +472,8 @@ impl OpcUaMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let (session, units) = {
             let guard = self.inner.lock().await;
-            match guard.as_ref() {
-                Some(c) => {
+            match usable(&guard, Some(&p.tag_id)) {
+                Ok(c) => {
                     let units = c
                         .topology
                         .tags
@@ -471,7 +483,7 @@ impl OpcUaMcpServer {
                         .unwrap_or_default();
                     (c.session.clone(), units)
                 }
-                None => return Ok(not_connected(Some(&p.tag_id))),
+                Err(e) => return Ok(fw_error(e)),
             }
         };
 
@@ -570,12 +582,12 @@ impl OpcUaMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let (session, perm) = {
             let guard = self.inner.lock().await;
-            match guard.as_ref() {
-                Some(c) => {
+            match usable(&guard, Some(&p.tag_id)) {
+                Ok(c) => {
                     let perm = c.topology.write_permissions.get(&p.tag_id).cloned();
                     (c.session.clone(), perm)
                 }
-                None => return Ok(not_connected(Some(&p.tag_id))),
+                Err(e) => return Ok(fw_error(e)),
             }
         };
 
@@ -661,13 +673,14 @@ impl OpcUaMcpServer {
             match guard.as_ref() {
                 Some(c) => {
                     let uptime = c.connected_at.elapsed().as_secs();
+                    let status = c.status.borrow().clone();
                     (
-                        true,
-                        "connected".to_string(),
+                        status.state == ConnState::Connected,
+                        status.describe(),
                         c.server_name.clone(),
                         c.protocol_version.clone(),
                         uptime,
-                        None,
+                        status.last_error,
                     )
                 }
                 None => (

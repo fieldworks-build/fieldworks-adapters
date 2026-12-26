@@ -1195,6 +1195,7 @@ dependencies = [
  "async-opcua",
  "chrono",
  "fieldworks-adapter-core",
+ "futures-util",
  "rmcp",
  "serde",
  "serde_json",
